@@ -299,7 +299,7 @@ static void make_bar(long pct, int color, const char *fg, char *out, size_t out_
     long full = eighths / 8;
     long rem = eighths % 8;
     size_t pos = 0;
-    pos += (size_t)snprintf(out + pos, out_sz - pos, "%s\033[48;2;38;43;54m", fg);
+    pos += (size_t)snprintf(out + pos, out_sz - pos, "%s\033[48;2;75;85;99m", fg);
     for (long i = 0; i < 10 && pos + 8 < out_sz; i++) {
         const char *blk = (i < full) ? "\xe2\x96\x88"
                         : (i == full && rem > 0) ? partials[rem]
