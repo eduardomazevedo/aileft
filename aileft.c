@@ -19,6 +19,7 @@ typedef struct {
     char tool[32];
     char bar[40];
     char left[32];
+    long left_pct;
     char time_left[32];
     char resets[64];
     int is_weekly;
@@ -269,12 +270,27 @@ static time_t parse_iso8601_utc(const char *s) {
 }
 
 static void make_bar(long pct, char *out) {
-    long filled = (pct + 5) / 10;
-    if (filled < 0) filled = 0;
-    if (filled > 10) filled = 10;
+    static const char *partials[8] = {
+        "\xe2\x96\x91", /* ░ (0/8) */
+        "\xe2\x96\x8f", /* ▏ (1/8) */
+        "\xe2\x96\x8e", /* ▎ (2/8) */
+        "\xe2\x96\x8d", /* ▍ (3/8) */
+        "\xe2\x96\x8c", /* ▌ (4/8) */
+        "\xe2\x96\x8b", /* ▋ (5/8) */
+        "\xe2\x96\x8a", /* ▊ (6/8) */
+        "\xe2\x96\x89"  /* ▉ (7/8) */
+    };
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    long eighths = (pct * 80 + 50) / 100; /* 0..80 */
+    long full = eighths / 8;
+    long rem = eighths % 8;
     char *p = out;
     for (long i = 0; i < 10; i++) {
-        const char *blk = (i < filled) ? "\xe2\x96\x88" : "\xe2\x96\x91";
+        const char *blk;
+        if (i < full) blk = "\xe2\x96\x88"; /* █ */
+        else if (i == full && rem > 0) blk = partials[rem];
+        else blk = "\xe2\x96\x91"; /* ░ */
         memcpy(p, blk, 3);
         p += 3;
     }
@@ -341,6 +357,7 @@ static void parse_codex(const char *json, time_t now, Row *rows, int *nrows) {
         snprintf(r.tool, sizeof(r.tool), "codex");
         long left = 100 - lround(used);
         if (left < 0) left = 0;
+        r.left_pct = left;
         make_bar(left, r.bar);
         snprintf(r.left, sizeof(r.left), "%ld%%", left);
         format_row_times(&r, (time_t)reset_at, now, durs);
@@ -396,6 +413,7 @@ static void parse_agy(const char *json, time_t now, Row *rows, int *nrows) {
                     snprintf(r.tool, sizeof(r.tool), "%s", tool_name);
                     long left = lround(rem_frac * 100.0);
                     if (left < 0) left = 0;
+                    r.left_pct = left;
                     make_bar(left, r.bar);
                     snprintf(r.left, sizeof(r.left), "%ld%%", left);
                     format_row_times(&r, parse_iso8601_utc(reset_str), now, durs);
@@ -512,15 +530,21 @@ int main(void) {
         if (l3 > w[3]) w[3] = l3;
     }
 
-    printf("%-*s  %-10s  %*s  %*s  %-*s\n",
-           w[0], hdr[0], "Bar", w[1], hdr[1], w[2], hdr[2], w[3], hdr[3]);
+    int color = isatty(STDOUT_FILENO) && !getenv("NO_COLOR");
+    const char *bold = color ? "\033[1m" : "";
+    const char *dim = color ? "\033[2m" : "";
+    const char *rst = color ? "\033[0m" : "";
+
+    printf("%s%-*s  %-10s  %*s  %*s  %-*s%s\n",
+           bold, w[0], hdr[0], "Bar", w[1], hdr[1], w[2], hdr[2], w[3], hdr[3], rst);
+    fputs(dim, stdout);
     for (int k = 0; k < w[0]; k++) putchar('-');
     printf("  ----------  ");
     for (int c = 1; c < 4; c++) {
         for (int k = 0; k < w[c]; k++) putchar('-');
         if (c < 3) printf("  ");
     }
-    putchar('\n');
+    printf("%s\n", rst);
 
     for (int pass = 1; pass >= 0; pass--) {
         int printed_hdr = 0;
@@ -528,12 +552,18 @@ int main(void) {
             if (rows[i].is_weekly != pass) continue;
             if (!printed_hdr) {
                 if (pass == 0) putchar('\n');
-                printf("%s\n", pass ? "Weekly" : "5h");
+                printf("%s%s%s\n", bold, pass ? "Weekly" : "5h", rst);
                 printed_hdr = 1;
             }
-            printf("%-*s  %s  %*s  %*s  %-*s\n",
+            const char *bar_col = "";
+            if (color) {
+                bar_col = (rows[i].left_pct >= 50) ? "\033[32m"
+                        : (rows[i].left_pct >= 20) ? "\033[33m"
+                        : "\033[31m";
+            }
+            printf("%-*s  %s%s%s  %*s  %*s  %-*s\n",
                    w[0], rows[i].tool,
-                   rows[i].bar,
+                   bar_col, rows[i].bar, rst,
                    w[1], rows[i].left,
                    w[2], rows[i].time_left,
                    w[3], rows[i].resets);
