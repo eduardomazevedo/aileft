@@ -17,6 +17,7 @@
 typedef struct {
     char window[32];
     char tool[32];
+    char bar[40];
     char left[32];
     char time_left[32];
     char resets[64];
@@ -267,6 +268,19 @@ static time_t parse_iso8601_utc(const char *s) {
     return timegm(&tm);
 }
 
+static void make_bar(long pct, char *out) {
+    long filled = (pct + 5) / 10;
+    if (filled < 0) filled = 0;
+    if (filled > 10) filled = 10;
+    char *p = out;
+    for (long i = 0; i < 10; i++) {
+        const char *blk = (i < filled) ? "\xe2\x96\x88" : "\xe2\x96\x91";
+        memcpy(p, blk, 3);
+        p += 3;
+    }
+    *p = '\0';
+}
+
 static void format_row_times(Row *r, time_t reset_epoch, time_t now, long dur_secs) {
     long rem = (long)(reset_epoch - now);
     if (rem < 0) rem = 0;
@@ -327,6 +341,7 @@ static void parse_codex(const char *json, time_t now, Row *rows, int *nrows) {
         snprintf(r.tool, sizeof(r.tool), "codex");
         long left = 100 - lround(used);
         if (left < 0) left = 0;
+        make_bar(left, r.bar);
         snprintf(r.left, sizeof(r.left), "%ld%%", left);
         format_row_times(&r, (time_t)reset_at, now, durs);
         rows[(*nrows)++] = r;
@@ -379,7 +394,10 @@ static void parse_agy(const char *json, time_t now, Row *rows, int *nrows) {
                         snprintf(r.window, sizeof(r.window), "%s", win);
                     }
                     snprintf(r.tool, sizeof(r.tool), "%s", tool_name);
-                    snprintf(r.left, sizeof(r.left), "%ld%%", lround(rem_frac * 100.0));
+                    long left = lround(rem_frac * 100.0);
+                    if (left < 0) left = 0;
+                    make_bar(left, r.bar);
+                    snprintf(r.left, sizeof(r.left), "%ld%%", left);
                     format_row_times(&r, parse_iso8601_utc(reset_str), now, durs);
                     rows[(*nrows)++] = r;
                 }
@@ -494,9 +512,11 @@ int main(void) {
         if (l3 > w[3]) w[3] = l3;
     }
 
-    printf("%-*s  %*s  %*s  %-*s\n",
-           w[0], hdr[0], w[1], hdr[1], w[2], hdr[2], w[3], hdr[3]);
-    for (int c = 0; c < 4; c++) {
+    printf("%-*s  %-10s  %*s  %*s  %-*s\n",
+           w[0], hdr[0], "Bar", w[1], hdr[1], w[2], hdr[2], w[3], hdr[3]);
+    for (int k = 0; k < w[0]; k++) putchar('-');
+    printf("  ----------  ");
+    for (int c = 1; c < 4; c++) {
         for (int k = 0; k < w[c]; k++) putchar('-');
         if (c < 3) printf("  ");
     }
@@ -511,8 +531,9 @@ int main(void) {
                 printf("%s\n", pass ? "Weekly" : "5h");
                 printed_hdr = 1;
             }
-            printf("%-*s  %*s  %*s  %-*s\n",
+            printf("%-*s  %s  %*s  %*s  %-*s\n",
                    w[0], rows[i].tool,
+                   rows[i].bar,
                    w[1], rows[i].left,
                    w[2], rows[i].time_left,
                    w[3], rows[i].resets);

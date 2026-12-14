@@ -74,8 +74,15 @@ now_epoch=$(date +%s)
     rel="${mins}m"
   fi
   reset_fmt="$(date -d "@$reset_epoch" '+%b %d %H:%M') ($rel)"
+  filled=$(( (left + 5) / 10 ))
+  (( filled < 0 )) && filled=0
+  (( filled > 10 )) && filled=10
+  bar=""
+  for ((i=0; i<10; i++)); do
+    if (( i < filled )); then bar+="█"; else bar+="░"; fi
+  done
   order=$([[ "$win" == "Weekly" ]] && echo 0 || echo 1)
-  printf "%d\t%s\t%s\t%s%%\t%s\t%s\n" "$order" "$win" "$tool" "$left" "$time_str" "$reset_fmt"
+  printf "%d\t%s\t%s\t%s\t%s%%\t%s\t%s\n" "$order" "$win" "$tool" "$bar" "$left" "$time_str" "$reset_fmt"
 done | sort -t$'\t' -k1,1n -s | awk -F'\t' '
 BEGIN {
   hdr[0]="Tool"; hdr[1]="Left"; hdr[2]="Time Left"; hdr[3]="Resets"
@@ -84,20 +91,26 @@ BEGIN {
 }
 {
   win[n]=$2
-  for (j=0; j<4; j++) {
-    rows[n,j]=$(j+3)
-    if (length(rows[n,j]) > w[j]) w[j]=length(rows[n,j])
-  }
+  tool[n]=$3
+  bar[n]=$4
+  left[n]=$5
+  tleft[n]=$6
+  resets[n]=$7
+  if (length(tool[n]) > w[0]) w[0]=length(tool[n])
+  if (length(left[n]) > w[1]) w[1]=length(left[n])
+  if (length(tleft[n]) > w[2]) w[2]=length(tleft[n])
+  if (length(resets[n]) > w[3]) w[3]=length(resets[n])
   n++
 }
 END {
-  fmt=sprintf("%%-%ds  %%%ds  %%%ds  %%-%ds\n", w[0], w[1], w[2], w[3])
-  printf fmt, hdr[0], hdr[1], hdr[2], hdr[3]
+  hfmt=sprintf("%%-%ds  %%-10s  %%%ds  %%%ds  %%-%ds\n", w[0], w[1], w[2], w[3])
+  rfmt=sprintf("%%-%ds  %%s  %%%ds  %%%ds  %%-%ds\n", w[0], w[1], w[2], w[3])
+  printf hfmt, hdr[0], "Bar", hdr[1], hdr[2], hdr[3]
   for (j=0; j<4; j++) {
     s=""; for (k=0; k<w[j]; k++) s=s "-"
     dash[j]=s
   }
-  printf fmt, dash[0], dash[1], dash[2], dash[3]
+  printf hfmt, dash[0], "----------", dash[1], dash[2], dash[3]
   prev=""
   for (i=0; i<n; i++) {
     if (win[i] != prev) {
@@ -105,7 +118,7 @@ END {
       print win[i]
       prev=win[i]
     }
-    printf fmt, rows[i,0], rows[i,1], rows[i,2], rows[i,3]
+    printf rfmt, tool[i], bar[i], left[i], tleft[i], resets[i]
   }
 }
 '
