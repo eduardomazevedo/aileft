@@ -78,25 +78,34 @@ now_epoch=$(date +%s)
   printf "%d\t%s\t%s\t%s%%\t%s\t%s\n" "$order" "$win" "$tool" "$left" "$time_str" "$reset_fmt"
 done | sort -t$'\t' -k1,1n -s | awk -F'\t' '
 BEGIN {
-  rows[0,0]="Window"; rows[0,1]="Tool"; rows[0,2]="Left"; rows[0,3]="Time Left"; rows[0,4]="Resets"
-  n=1
-  for (j=0; j<5; j++) w[j]=length(rows[0,j])
+  hdr[0]="Tool"; hdr[1]="Left"; hdr[2]="Time Left"; hdr[3]="Resets"
+  n=0
+  for (j=0; j<4; j++) w[j]=length(hdr[j])
 }
 {
-  for (j=0; j<5; j++) {
-    rows[n,j]=$(j+2)
+  win[n]=$2
+  for (j=0; j<4; j++) {
+    rows[n,j]=$(j+3)
     if (length(rows[n,j]) > w[j]) w[j]=length(rows[n,j])
   }
   n++
 }
 END {
-  fmt=sprintf("%%-%ds  %%-%ds  %%%ds  %%%ds  %%-%ds\n", w[0], w[1], w[2], w[3], w[4])
-  printf fmt, rows[0,0], rows[0,1], rows[0,2], rows[0,3], rows[0,4]
-  for (j=0; j<5; j++) {
+  fmt=sprintf("%%-%ds  %%%ds  %%%ds  %%-%ds\n", w[0], w[1], w[2], w[3])
+  printf fmt, hdr[0], hdr[1], hdr[2], hdr[3]
+  for (j=0; j<4; j++) {
     s=""; for (k=0; k<w[j]; k++) s=s "-"
     dash[j]=s
   }
-  printf fmt, dash[0], dash[1], dash[2], dash[3], dash[4]
-  for (i=1; i<n; i++) printf fmt, rows[i,0], rows[i,1], rows[i,2], rows[i,3], rows[i,4]
+  printf fmt, dash[0], dash[1], dash[2], dash[3]
+  prev=""
+  for (i=0; i<n; i++) {
+    if (win[i] != prev) {
+      if (prev != "") printf "\n"
+      print win[i]
+      prev=win[i]
+    }
+    printf fmt, rows[i,0], rows[i,1], rows[i,2], rows[i,3]
+  }
 }
 '

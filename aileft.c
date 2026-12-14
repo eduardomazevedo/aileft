@@ -480,45 +480,43 @@ int main(void) {
     free(job_agy.body);
     SSL_CTX_free(g_ssl_ctx);
 
-    Row sorted[16];
-    int nsorted = 0;
-    for (int pass = 1; pass >= 0; pass--) {
-        for (int i = 0; i < nrows; i++) {
-            if (rows[i].is_weekly == pass) sorted[nsorted++] = rows[i];
-        }
-    }
-
-    const char *hdr[5] = {"Window", "Tool", "Left", "Time Left", "Resets"};
-    int w[5] = {(int)strlen(hdr[0]), (int)strlen(hdr[1]), (int)strlen(hdr[2]),
-                (int)strlen(hdr[3]), (int)strlen(hdr[4])};
-    for (int i = 0; i < nsorted; i++) {
-        int l0 = (int)strlen(sorted[i].window);
-        int l1 = (int)strlen(sorted[i].tool);
-        int l2 = (int)strlen(sorted[i].left);
-        int l3 = (int)strlen(sorted[i].time_left);
-        int l4 = (int)strlen(sorted[i].resets);
+    const char *hdr[4] = {"Tool", "Left", "Time Left", "Resets"};
+    int w[4] = {(int)strlen(hdr[0]), (int)strlen(hdr[1]),
+                (int)strlen(hdr[2]), (int)strlen(hdr[3])};
+    for (int i = 0; i < nrows; i++) {
+        int l0 = (int)strlen(rows[i].tool);
+        int l1 = (int)strlen(rows[i].left);
+        int l2 = (int)strlen(rows[i].time_left);
+        int l3 = (int)strlen(rows[i].resets);
         if (l0 > w[0]) w[0] = l0;
         if (l1 > w[1]) w[1] = l1;
         if (l2 > w[2]) w[2] = l2;
         if (l3 > w[3]) w[3] = l3;
-        if (l4 > w[4]) w[4] = l4;
     }
 
-    printf("%-*s  %-*s  %*s  %*s  %-*s\n",
-           w[0], hdr[0], w[1], hdr[1], w[2], hdr[2], w[3], hdr[3], w[4], hdr[4]);
-    for (int c = 0; c < 5; c++) {
+    printf("%-*s  %*s  %*s  %-*s\n",
+           w[0], hdr[0], w[1], hdr[1], w[2], hdr[2], w[3], hdr[3]);
+    for (int c = 0; c < 4; c++) {
         for (int k = 0; k < w[c]; k++) putchar('-');
-        if (c < 4) printf("  ");
+        if (c < 3) printf("  ");
     }
     putchar('\n');
 
-    for (int i = 0; i < nsorted; i++) {
-        printf("%-*s  %-*s  %*s  %*s  %-*s\n",
-               w[0], sorted[i].window,
-               w[1], sorted[i].tool,
-               w[2], sorted[i].left,
-               w[3], sorted[i].time_left,
-               w[4], sorted[i].resets);
+    for (int pass = 1; pass >= 0; pass--) {
+        int printed_hdr = 0;
+        for (int i = 0; i < nrows; i++) {
+            if (rows[i].is_weekly != pass) continue;
+            if (!printed_hdr) {
+                if (pass == 0) putchar('\n');
+                printf("%s\n", pass ? "Weekly" : "5h");
+                printed_hdr = 1;
+            }
+            printf("%-*s  %*s  %*s  %-*s\n",
+                   w[0], rows[i].tool,
+                   w[1], rows[i].left,
+                   w[2], rows[i].time_left,
+                   w[3], rows[i].resets);
+        }
     }
 
     return (job_codex.ok && job_agy.ok) ? 0 : 1;
