@@ -299,7 +299,7 @@ static void make_bar(long pct, int color, const char *fg, char *out, size_t out_
     long full = eighths / 8;
     long rem = eighths % 8;
     size_t pos = 0;
-    pos += (size_t)snprintf(out + pos, out_sz - pos, "%s\033[48;5;237m", fg);
+    pos += (size_t)snprintf(out + pos, out_sz - pos, "%s\033[48;2;38;43;54m", fg);
     for (long i = 0; i < 10 && pos + 8 < out_sz; i++) {
         const char *blk = (i < full) ? "\xe2\x96\x88"
                         : (i == full && rem > 0) ? partials[rem]
@@ -548,7 +548,7 @@ int main(void) {
     const char *rst = color ? "\033[0m" : "";
 
     printf("%s%-*s  %-10s  %*s  %*s  %-*s%s\n",
-           bold, w[0], hdr[0], "Bar", w[1], hdr[1], w[2], hdr[2], w[3], hdr[3], rst);
+           bold, w[0], hdr[0], "", w[1], hdr[1], w[2], hdr[2], w[3], hdr[3], rst);
     fputs(dim, stdout);
     for (int k = 0; k < w[0]; k++) putchar('-');
     printf("  ----------  ");
@@ -569,11 +569,11 @@ int main(void) {
             }
             const char *bar_col = "";
             if (color) {
-                bar_col = (rows[i].left_pct >= 50) ? "\033[32m"
-                        : (rows[i].left_pct >= 20) ? "\033[33m"
-                        : "\033[31m";
+                bar_col = (rows[i].left_pct >= 50) ? "\033[38;2;96;165;250m"
+                        : (rows[i].left_pct >= 20) ? "\033[38;2;251;191;36m"
+                        : "\033[38;2;248;113;113m";
             }
-            char bar[64];
+            char bar[128];
             make_bar(rows[i].left_pct, color, bar_col, bar, sizeof(bar));
             printf("%-*s  %s  %*s  %*s  %-*s\n",
                    w[0], rows[i].tool,
