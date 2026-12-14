@@ -269,32 +269,46 @@ static time_t parse_iso8601_utc(const char *s) {
     return timegm(&tm);
 }
 
-static void make_bar(long pct, char *out) {
+static void make_bar(long pct, int color, const char *fg, char *out, size_t out_sz) {
     static const char *partials[8] = {
-        "\xe2\x96\x91", /* ░ (0/8) */
-        "\xe2\x96\x8f", /* ▏ (1/8) */
-        "\xe2\x96\x8e", /* ▎ (2/8) */
-        "\xe2\x96\x8d", /* ▍ (3/8) */
-        "\xe2\x96\x8c", /* ▌ (4/8) */
-        "\xe2\x96\x8b", /* ▋ (5/8) */
-        "\xe2\x96\x8a", /* ▊ (6/8) */
-        "\xe2\x96\x89"  /* ▉ (7/8) */
+        " ",            /* 0/8 */
+        "\xe2\x96\x8f", /* ▏ 1/8 */
+        "\xe2\x96\x8e", /* ▎ 2/8 */
+        "\xe2\x96\x8d", /* ▍ 3/8 */
+        "\xe2\x96\x8c", /* ▌ 4/8 */
+        "\xe2\x96\x8b", /* ▋ 5/8 */
+        "\xe2\x96\x8a", /* ▊ 6/8 */
+        "\xe2\x96\x89"  /* ▉ 7/8 */
     };
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
+
+    if (!color) {
+        long filled = (pct + 5) / 10;
+        char *p = out;
+        for (long i = 0; i < 10; i++) {
+            const char *blk = (i < filled) ? "\xe2\x96\x88" : "\xe2\x96\x91";
+            memcpy(p, blk, 3);
+            p += 3;
+        }
+        *p = '\0';
+        return;
+    }
+
     long eighths = (pct * 80 + 50) / 100; /* 0..80 */
     long full = eighths / 8;
     long rem = eighths % 8;
-    char *p = out;
-    for (long i = 0; i < 10; i++) {
-        const char *blk;
-        if (i < full) blk = "\xe2\x96\x88"; /* █ */
-        else if (i == full && rem > 0) blk = partials[rem];
-        else blk = "\xe2\x96\x91"; /* ░ */
-        memcpy(p, blk, 3);
-        p += 3;
+    size_t pos = 0;
+    pos += (size_t)snprintf(out + pos, out_sz - pos, "%s\033[48;5;237m", fg);
+    for (long i = 0; i < 10 && pos + 8 < out_sz; i++) {
+        const char *blk = (i < full) ? "\xe2\x96\x88"
+                        : (i == full && rem > 0) ? partials[rem]
+                        : " ";
+        size_t blen = strlen(blk);
+        memcpy(out + pos, blk, blen);
+        pos += blen;
     }
-    *p = '\0';
+    snprintf(out + pos, out_sz - pos, "\033[0m");
 }
 
 static void format_row_times(Row *r, time_t reset_epoch, time_t now, long dur_secs) {
@@ -358,7 +372,6 @@ static void parse_codex(const char *json, time_t now, Row *rows, int *nrows) {
         long left = 100 - lround(used);
         if (left < 0) left = 0;
         r.left_pct = left;
-        make_bar(left, r.bar);
         snprintf(r.left, sizeof(r.left), "%ld%%", left);
         format_row_times(&r, (time_t)reset_at, now, durs);
         rows[(*nrows)++] = r;
@@ -414,7 +427,6 @@ static void parse_agy(const char *json, time_t now, Row *rows, int *nrows) {
                     long left = lround(rem_frac * 100.0);
                     if (left < 0) left = 0;
                     r.left_pct = left;
-                    make_bar(left, r.bar);
                     snprintf(r.left, sizeof(r.left), "%ld%%", left);
                     format_row_times(&r, parse_iso8601_utc(reset_str), now, durs);
                     rows[(*nrows)++] = r;
@@ -561,9 +573,11 @@ int main(void) {
                         : (rows[i].left_pct >= 20) ? "\033[33m"
                         : "\033[31m";
             }
-            printf("%-*s  %s%s%s  %*s  %*s  %-*s\n",
+            char bar[64];
+            make_bar(rows[i].left_pct, color, bar_col, bar, sizeof(bar));
+            printf("%-*s  %s  %*s  %*s  %-*s\n",
                    w[0], rows[i].tool,
-                   bar_col, rows[i].bar, rst,
+                   bar,
                    w[1], rows[i].left,
                    w[2], rows[i].time_left,
                    w[3], rows[i].resets);
