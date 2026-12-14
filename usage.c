@@ -1,0 +1,525 @@
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <math.h>
+#include <netdb.h>
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+typedef struct {
+    char window[32];
+    char tool[32];
+    char left[32];
+    char time_left[32];
+    char resets[64];
+    int is_weekly;
+} Row;
+
+typedef struct {
+    const char *host;
+    const char *request;
+    char *body;
+    int ok;
+    char err[128];
+} HttpJob;
+
+static char *read_file_str(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 0 || sz > 1024 * 1024) {
+        fclose(f);
+        return NULL;
+    }
+    char *buf = malloc((size_t)sz + 1);
+    if (!buf) {
+        fclose(f);
+        return NULL;
+    }
+    size_t n = fread(buf, 1, (size_t)sz, f);
+    buf[n] = '\0';
+    fclose(f);
+    return buf;
+}
+
+static const char *skip_ws(const char *p) {
+    while (*p && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
+    return p;
+}
+
+/* Find `"key":` at top level of object [start, end) (start points to '{') and return value start. */
+static const char *json_find_key(const char *start, const char *end, const char *key) {
+    size_t klen = strlen(key);
+    const char *p = start;
+    int depth = 0;
+    while (p < end) {
+        if (*p == '"') {
+            const char *q = p + 1;
+            while (q < end && *q != '"') {
+                if (*q == '\\' && q + 1 < end) q++;
+                q++;
+            }
+            if (q >= end) break;
+            if (depth == 1 && (size_t)(q - (p + 1)) == klen && memcmp(p + 1, key, klen) == 0) {
+                const char *after = skip_ws(q + 1);
+                if (after < end && *after == ':') {
+                    return skip_ws(after + 1);
+                }
+            }
+            p = q + 1;
+        } else {
+            if (*p == '{' || *p == '[') depth++;
+            else if (*p == '}' || *p == ']') depth--;
+            p++;
+        }
+    }
+    return NULL;
+}
+
+/* Find matching '}' or ']' starting at p (which must point to '{' or '['). */
+static const char *json_match_brace(const char *p, const char *end) {
+    char open = *p, close = (open == '{') ? '}' : ']';
+    int depth = 0;
+    int in_str = 0;
+    while (p < end) {
+        if (in_str) {
+            if (*p == '\\' && p + 1 < end) p++;
+            else if (*p == '"') in_str = 0;
+        } else {
+            if (*p == '"') in_str = 1;
+            else if (*p == open) depth++;
+            else if (*p == close) {
+                depth--;
+                if (depth == 0) return p + 1;
+            }
+        }
+        p++;
+    }
+    return NULL;
+}
+
+static int json_read_str(const char *val, char *out, size_t out_sz) {
+    if (!val || *val != '"') return 0;
+    const char *p = val + 1;
+    size_t i = 0;
+    while (*p && *p != '"') {
+        if (*p == '\\' && p[1]) p++;
+        if (i + 1 < out_sz) out[i++] = *p;
+        p++;
+    }
+    out[i] = '\0';
+    return *p == '"';
+}
+
+static int json_read_double(const char *val, double *out) {
+    if (!val) return 0;
+    char *endp = NULL;
+    double v = strtod(val, &endp);
+    if (endp == val) return 0;
+    *out = v;
+    return 1;
+}
+
+static char *decode_chunked(const char *src, size_t len) {
+    char *out = malloc(len + 1);
+    if (!out) return NULL;
+    size_t out_i = 0;
+    const char *p = src, *end = src + len;
+    while (p < end) {
+        char *next = NULL;
+        unsigned long chunk_len = strtoul(p, &next, 16);
+        if (next == p) break;
+        const char *crlf = strstr(next, "\r\n");
+        if (!crlf) break;
+        p = crlf + 2;
+        if (chunk_len == 0) break;
+        if (p + chunk_len > end) chunk_len = (unsigned long)(end - p);
+        memcpy(out + out_i, p, chunk_len);
+        out_i += chunk_len;
+        p += chunk_len;
+        if (p + 2 <= end && p[0] == '\r' && p[1] == '\n') p += 2;
+    }
+    out[out_i] = '\0';
+    return out;
+}
+
+static SSL_CTX *g_ssl_ctx = NULL;
+
+static void *http_worker(void *arg) {
+    HttpJob *job = (HttpJob *)arg;
+    struct addrinfo hints = {0}, *res = NULL;
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+
+    if (getaddrinfo(job->host, "443", &hints, &res) != 0) {
+        snprintf(job->err, sizeof(job->err), "DNS failed for %s", job->host);
+        return NULL;
+    }
+
+    int fd = -1;
+    for (struct addrinfo *rp = res; rp; rp = rp->ai_next) {
+        fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (fd < 0) continue;
+        struct timeval tv = {.tv_sec = 10, .tv_usec = 0};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        if (connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) break;
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    if (fd < 0) {
+        snprintf(job->err, sizeof(job->err), "connect failed for %s", job->host);
+        return NULL;
+    }
+
+    SSL *ssl = SSL_new(g_ssl_ctx);
+    SSL_set_fd(ssl, fd);
+    SSL_set_tlsext_host_name(ssl, job->host);
+    SSL_set1_host(ssl, job->host);
+    if (SSL_connect(ssl) <= 0) {
+        snprintf(job->err, sizeof(job->err), "TLS handshake failed for %s", job->host);
+        SSL_free(ssl);
+        close(fd);
+        return NULL;
+    }
+
+    size_t req_len = strlen(job->request);
+    size_t sent = 0;
+    while (sent < req_len) {
+        int n = SSL_write(ssl, job->request + sent, (int)(req_len - sent));
+        if (n <= 0) {
+            snprintf(job->err, sizeof(job->err), "SSL_write failed for %s", job->host);
+            SSL_free(ssl);
+            close(fd);
+            return NULL;
+        }
+        sent += (size_t)n;
+    }
+
+    size_t cap = 16384, len = 0;
+    char *raw = malloc(cap);
+    for (;;) {
+        if (len + 4096 > cap) {
+            cap *= 2;
+            raw = realloc(raw, cap);
+        }
+        int n = SSL_read(ssl, raw + len, 4096);
+        if (n <= 0) break;
+        len += (size_t)n;
+    }
+    raw[len] = '\0';
+
+    SSL_shutdown(ssl);
+    SSL_free(ssl);
+    close(fd);
+
+    char *hdr_end = strstr(raw, "\r\n\r\n");
+    if (!hdr_end) {
+        snprintf(job->err, sizeof(job->err), "malformed HTTP response from %s", job->host);
+        free(raw);
+        return NULL;
+    }
+
+    int status = 0;
+    if (sscanf(raw, "HTTP/%*d.%*d %d", &status) != 1 || status < 200 || status >= 300) {
+        snprintf(job->err, sizeof(job->err), "HTTP %d from %s", status, job->host);
+        free(raw);
+        return NULL;
+    }
+
+    *hdr_end = '\0';
+    int is_chunked = (strcasestr(raw, "Transfer-Encoding: chunked") != NULL);
+    const char *body_start = hdr_end + 4;
+    size_t body_len = len - (size_t)(body_start - raw);
+
+    if (is_chunked) {
+        job->body = decode_chunked(body_start, body_len);
+    } else {
+        job->body = malloc(body_len + 1);
+        memcpy(job->body, body_start, body_len);
+        job->body[body_len] = '\0';
+    }
+    free(raw);
+    job->ok = (job->body != NULL);
+    return NULL;
+}
+
+static time_t parse_iso8601_utc(const char *s) {
+    struct tm tm = {0};
+    if (sscanf(s, "%d-%d-%dT%d:%d:%d",
+               &tm.tm_year, &tm.tm_mon, &tm.tm_mday,
+               &tm.tm_hour, &tm.tm_min, &tm.tm_sec) != 6) {
+        return 0;
+    }
+    tm.tm_year -= 1900;
+    tm.tm_mon -= 1;
+    return timegm(&tm);
+}
+
+static void format_row_times(Row *r, time_t reset_epoch, time_t now, long dur_secs) {
+    long rem = (long)(reset_epoch - now);
+    if (rem < 0) rem = 0;
+    if (dur_secs > 0) {
+        long pct = (rem * 100 + dur_secs / 2) / dur_secs;
+        if (pct > 100) pct = 100;
+        snprintf(r->time_left, sizeof(r->time_left), "%ld%%", pct);
+    } else {
+        snprintf(r->time_left, sizeof(r->time_left), "-");
+    }
+
+    struct tm local_tm;
+    localtime_r(&reset_epoch, &local_tm);
+    char datebuf[24];
+    strftime(datebuf, sizeof(datebuf), "%b %d %H:%M", &local_tm);
+
+    long days = rem / 86400;
+    long hours = (rem % 86400) / 3600;
+    long mins = (rem % 3600) / 60;
+    if (days > 0) {
+        snprintf(r->resets, sizeof(r->resets), "%s (%ldd %ldh)", datebuf, days, hours);
+    } else if (hours > 0) {
+        snprintf(r->resets, sizeof(r->resets), "%s (%ldh %ldm)", datebuf, hours, mins);
+    } else {
+        snprintf(r->resets, sizeof(r->resets), "%s (%ldm)", datebuf, mins);
+    }
+}
+
+static void parse_codex(const char *json, time_t now, Row *rows, int *nrows) {
+    const char *end = json + strlen(json);
+    const char *rl = json_find_key(json, end, "rate_limit");
+    if (!rl || *rl != '{') return;
+    const char *rl_end = json_match_brace(rl, end);
+    if (!rl_end) return;
+
+    const char *keys[2] = {"primary_window", "secondary_window"};
+    for (int i = 0; i < 2; i++) {
+        const char *w = json_find_key(rl, rl_end, keys[i]);
+        if (!w || *w != '{') continue;
+        const char *w_end = json_match_brace(w, rl_end);
+        if (!w_end) continue;
+
+        double used = 0, dur = 0, reset_at = 0;
+        if (!json_read_double(json_find_key(w, w_end, "used_percent"), &used)) continue;
+        if (!json_read_double(json_find_key(w, w_end, "limit_window_seconds"), &dur)) continue;
+        if (!json_read_double(json_find_key(w, w_end, "reset_at"), &reset_at)) continue;
+
+        Row r = {0};
+        long durs = (long)dur;
+        if (durs == 604800) {
+            snprintf(r.window, sizeof(r.window), "Weekly");
+            r.is_weekly = 1;
+        } else if (durs == 18000) {
+            snprintf(r.window, sizeof(r.window), "5h");
+        } else {
+            snprintf(r.window, sizeof(r.window), "%ldm", durs / 60);
+        }
+        snprintf(r.tool, sizeof(r.tool), "codex");
+        long left = 100 - lround(used);
+        if (left < 0) left = 0;
+        snprintf(r.left, sizeof(r.left), "%ld%%", left);
+        format_row_times(&r, (time_t)reset_at, now, durs);
+        rows[(*nrows)++] = r;
+    }
+}
+
+static void parse_agy(const char *json, time_t now, Row *rows, int *nrows) {
+    const char *end = json + strlen(json);
+    const char *groups = json_find_key(json, end, "groups");
+    if (!groups || *groups != '[') return;
+    const char *groups_end = json_match_brace(groups, end);
+    if (!groups_end) return;
+
+    const char *p = groups + 1;
+    while (p < groups_end) {
+        p = skip_ws(p);
+        if (*p != '{') { p++; continue; }
+        const char *g_end = json_match_brace(p, groups_end);
+        if (!g_end) break;
+
+        char dname[64] = "";
+        json_read_str(json_find_key(p, g_end, "displayName"), dname, sizeof(dname));
+        const char *tool_name = (strcasestr(dname, "Gemini") != NULL) ? "agy (Gemini)" : "agy (Claude/GPT)";
+
+        const char *buckets = json_find_key(p, g_end, "buckets");
+        if (buckets && *buckets == '[') {
+            const char *b_arr_end = json_match_brace(buckets, g_end);
+            const char *bp = buckets + 1;
+            while (bp < b_arr_end) {
+                bp = skip_ws(bp);
+                if (*bp != '{') { bp++; continue; }
+                const char *b_end = json_match_brace(bp, b_arr_end);
+                if (!b_end) break;
+
+                char win[16] = "", reset_str[48] = "";
+                double rem_frac = 0;
+                json_read_str(json_find_key(bp, b_end, "window"), win, sizeof(win));
+                json_read_str(json_find_key(bp, b_end, "resetTime"), reset_str, sizeof(reset_str));
+                if (json_read_double(json_find_key(bp, b_end, "remainingFraction"), &rem_frac)) {
+                    Row r = {0};
+                    long durs = 0;
+                    if (strcmp(win, "weekly") == 0) {
+                        snprintf(r.window, sizeof(r.window), "Weekly");
+                        r.is_weekly = 1;
+                        durs = 604800;
+                    } else if (strcmp(win, "5h") == 0) {
+                        snprintf(r.window, sizeof(r.window), "5h");
+                        durs = 18000;
+                    } else {
+                        snprintf(r.window, sizeof(r.window), "%s", win);
+                    }
+                    snprintf(r.tool, sizeof(r.tool), "%s", tool_name);
+                    snprintf(r.left, sizeof(r.left), "%ld%%", lround(rem_frac * 100.0));
+                    format_row_times(&r, parse_iso8601_utc(reset_str), now, durs);
+                    rows[(*nrows)++] = r;
+                }
+                bp = b_end;
+            }
+        }
+        p = g_end;
+    }
+}
+
+int main(void) {
+    const char *home = getenv("HOME");
+    if (!home) return 1;
+
+    char codex_path[512], agy_path[512];
+    snprintf(codex_path, sizeof(codex_path), "%s/.codex/auth.json", home);
+    snprintf(agy_path, sizeof(agy_path), "%s/.gemini/antigravity-cli/antigravity-oauth-token", home);
+
+    char *codex_auth = read_file_str(codex_path);
+    char *agy_auth = read_file_str(agy_path);
+    if (!codex_auth || !agy_auth) {
+        fprintf(stderr, "error: failed to read auth files\n");
+        return 1;
+    }
+
+    char codex_tok[4096] = "", codex_acc[128] = "", agy_tok[4096] = "";
+    const char *c_end = codex_auth + strlen(codex_auth);
+    const char *tokens = json_find_key(codex_auth, c_end, "tokens");
+    if (tokens) {
+        const char *t_end = json_match_brace(tokens, c_end);
+        if (t_end) {
+            json_read_str(json_find_key(tokens, t_end, "access_token"), codex_tok, sizeof(codex_tok));
+            json_read_str(json_find_key(tokens, t_end, "account_id"), codex_acc, sizeof(codex_acc));
+        }
+    }
+
+    const char *a_end = agy_auth + strlen(agy_auth);
+    const char *atoken = json_find_key(agy_auth, a_end, "token");
+    if (atoken) {
+        const char *at_end = json_match_brace(atoken, a_end);
+        if (at_end) {
+            json_read_str(json_find_key(atoken, at_end, "access_token"), agy_tok, sizeof(agy_tok));
+        }
+    }
+
+    free(codex_auth);
+    free(agy_auth);
+
+    char codex_req[8192], agy_req[8192];
+    snprintf(codex_req, sizeof(codex_req),
+             "GET /backend-api/wham/usage HTTP/1.1\r\n"
+             "Host: chatgpt.com\r\n"
+             "Authorization: Bearer %s\r\n"
+             "ChatGPT-Account-Id: %s\r\n"
+             "User-Agent: codex-cli\r\n"
+             "Connection: close\r\n\r\n",
+             codex_tok, codex_acc);
+
+    snprintf(agy_req, sizeof(agy_req),
+             "POST /v1internal:retrieveUserQuotaSummary HTTP/1.1\r\n"
+             "Host: cloudcode-pa.googleapis.com\r\n"
+             "Authorization: Bearer %s\r\n"
+             "Content-Type: application/json\r\n"
+             "User-Agent: antigravity\r\n"
+             "Content-Length: 2\r\n"
+             "Connection: close\r\n\r\n{}",
+             agy_tok);
+
+    g_ssl_ctx = SSL_CTX_new(TLS_client_method());
+    SSL_CTX_set_default_verify_paths(g_ssl_ctx);
+    SSL_CTX_set_verify(g_ssl_ctx, SSL_VERIFY_PEER, NULL);
+
+    HttpJob job_codex = {.host = "chatgpt.com", .request = codex_req};
+    HttpJob job_agy = {.host = "cloudcode-pa.googleapis.com", .request = agy_req};
+
+    pthread_t t1, t2;
+    pthread_create(&t1, NULL, http_worker, &job_codex);
+    pthread_create(&t2, NULL, http_worker, &job_agy);
+    pthread_join(t1, NULL);
+    pthread_join(t2, NULL);
+
+    time_t now = time(NULL);
+    Row rows[16];
+    int nrows = 0;
+
+    if (job_codex.ok) {
+        parse_codex(job_codex.body, now, rows, &nrows);
+    } else {
+        fprintf(stderr, "error: codex: %s\n", job_codex.err);
+    }
+    if (job_agy.ok) {
+        parse_agy(job_agy.body, now, rows, &nrows);
+    } else {
+        fprintf(stderr, "error: agy: %s\n", job_agy.err);
+    }
+
+    free(job_codex.body);
+    free(job_agy.body);
+    SSL_CTX_free(g_ssl_ctx);
+
+    Row sorted[16];
+    int nsorted = 0;
+    for (int pass = 1; pass >= 0; pass--) {
+        for (int i = 0; i < nrows; i++) {
+            if (rows[i].is_weekly == pass) sorted[nsorted++] = rows[i];
+        }
+    }
+
+    const char *hdr[5] = {"Window", "Tool", "Left", "Time Left", "Resets"};
+    int w[5] = {(int)strlen(hdr[0]), (int)strlen(hdr[1]), (int)strlen(hdr[2]),
+                (int)strlen(hdr[3]), (int)strlen(hdr[4])};
+    for (int i = 0; i < nsorted; i++) {
+        int l0 = (int)strlen(sorted[i].window);
+        int l1 = (int)strlen(sorted[i].tool);
+        int l2 = (int)strlen(sorted[i].left);
+        int l3 = (int)strlen(sorted[i].time_left);
+        int l4 = (int)strlen(sorted[i].resets);
+        if (l0 > w[0]) w[0] = l0;
+        if (l1 > w[1]) w[1] = l1;
+        if (l2 > w[2]) w[2] = l2;
+        if (l3 > w[3]) w[3] = l3;
+        if (l4 > w[4]) w[4] = l4;
+    }
+
+    printf("%-*s  %-*s  %*s  %*s  %-*s\n",
+           w[0], hdr[0], w[1], hdr[1], w[2], hdr[2], w[3], hdr[3], w[4], hdr[4]);
+    for (int c = 0; c < 5; c++) {
+        for (int k = 0; k < w[c]; k++) putchar('-');
+        if (c < 4) printf("  ");
+    }
+    putchar('\n');
+
+    for (int i = 0; i < nsorted; i++) {
+        printf("%-*s  %-*s  %*s  %*s  %-*s\n",
+               w[0], sorted[i].window,
+               w[1], sorted[i].tool,
+               w[2], sorted[i].left,
+               w[3], sorted[i].time_left,
+               w[4], sorted[i].resets);
+    }
+
+    return (job_codex.ok && job_agy.ok) ? 0 : 1;
+}
