@@ -69,28 +69,6 @@ if (( ${#pids[@]} > 0 )); then
   wait "${pids[@]}"
 fi
 
-if [[ -f ~/.claude/.credentials.json ]]; then
-  c_code=$(cat "$tmpdir/claude.code" 2>/dev/null || echo "")
-  if [[ -z "$claude_tok" || "$c_code" == "401" || "$c_code" == "403" ]]; then
-    if claude auth status </dev/null >/dev/null 2>&1; then
-      claude -p --no-session-persistence --tools "" --strict-mcp-config --disable-slash-commands --setting-sources user --model haiku ok </dev/null >/dev/null 2>&1 || true
-      claude_tok=$(jq -r '.claudeAiOauth.accessToken // empty' ~/.claude/.credentials.json)
-      [[ -n "$claude_tok" ]] && fetch_claude "$claude_tok"
-    fi
-  fi
-fi
-
-if [[ -f ~/.codex/auth.json ]]; then
-  x_code=$(cat "$tmpdir/codex.code" 2>/dev/null || echo "")
-  if [[ ${#codex_auth[@]} -lt 2 || -z "${codex_auth[0]}" || "$x_code" == "401" || "$x_code" == "403" ]]; then
-    if codex login status </dev/null >/dev/null 2>&1; then
-      codex exec --ephemeral --skip-git-repo-check --ignore-user-config --ignore-rules ok </dev/null >/dev/null 2>&1 || true
-      readarray -t codex_auth < <(jq -r '.tokens.access_token, .tokens.account_id' ~/.codex/auth.json)
-      [[ ${#codex_auth[@]} -ge 2 && -n "${codex_auth[0]}" ]] && fetch_codex "${codex_auth[0]}" "${codex_auth[1]}"
-    fi
-  fi
-fi
-
 if [[ -f ~/.gemini/antigravity-cli/antigravity-oauth-token ]]; then
   a_code=$(cat "$tmpdir/agy.code" 2>/dev/null || echo "0")
   if [[ -z "$agy_token" || "$a_code" -ge 400 ]]; then

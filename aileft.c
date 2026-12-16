@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <limits.h>
 #include <netdb.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
@@ -19,15 +20,15 @@
 #include <time.h>
 #include <unistd.h>
 
+enum { MAX_ROWS = 32, MAX_RESPONSE = 1024 * 1024 };
+
 typedef struct {
     char window[32];
     char tool[32];
-    char bar[40];
     char left[32];
     long left_pct;
     char time_left[32];
     char resets[64];
-    int is_weekly;
 } Row;
 
 typedef struct {
@@ -122,18 +123,26 @@ static int json_read_str(const char *val, char *out, size_t out_sz) {
     size_t i = 0;
     while (*p && *p != '"') {
         if (*p == '\\' && p[1]) p++;
-        if (i + 1 < out_sz) out[i++] = *p;
+        if (i + 1 >= out_sz || (unsigned char)*p < 32) {
+            out[0] = '\0';
+            return 0;
+        }
+        out[i++] = *p;
         p++;
     }
     out[i] = '\0';
-    return *p == '"';
+    if (*p == '"') return 1;
+    out[0] = '\0';
+    return 0;
 }
 
 static int json_read_double(const char *val, double *out) {
     if (!val) return 0;
     char *endp = NULL;
     double v = strtod(val, &endp);
-    if (endp == val) return 0;
+    if (endp == val || !isfinite(v)) return 0;
+    endp = (char *)skip_ws(endp);
+    if (*endp != ',' && *endp != '}' && *endp != ']') return 0;
     *out = v;
     return 1;
 }
@@ -143,22 +152,26 @@ static char *decode_chunked(const char *src, size_t len) {
     if (!out) return NULL;
     size_t out_i = 0;
     const char *p = src, *end = src + len;
-    while (p < end) {
-        char *next = NULL;
+    while (p < end && isxdigit((unsigned char)*p)) {
+        char *next;
+        errno = 0;
         unsigned long chunk_len = strtoul(p, &next, 16);
-        if (next == p) break;
+        if (errno == ERANGE || (*next != ';' && *next != '\r')) break;
         const char *crlf = strstr(next, "\r\n");
         if (!crlf) break;
         p = crlf + 2;
-        if (chunk_len == 0) break;
-        if (p + chunk_len > end) chunk_len = (unsigned long)(end - p);
+        if (chunk_len == 0) {
+            out[out_i] = '\0';
+            return out;
+        }
+        if ((size_t)(end - p) < 2 || chunk_len > (size_t)(end - p) - 2) break;
+        if (memcmp(p + chunk_len, "\r\n", 2) != 0) break;
         memcpy(out + out_i, p, chunk_len);
         out_i += chunk_len;
-        p += chunk_len;
-        if (p + 2 <= end && p[0] == '\r' && p[1] == '\n') p += 2;
+        p += chunk_len + 2;
     }
-    out[out_i] = '\0';
-    return out;
+    free(out);
+    return NULL;
 }
 
 static SSL_CTX *g_ssl_ctx = NULL;
@@ -192,10 +205,8 @@ static void *http_worker(void *arg) {
     }
 
     SSL *ssl = SSL_new(g_ssl_ctx);
-    SSL_set_fd(ssl, fd);
-    SSL_set_tlsext_host_name(ssl, job->host);
-    SSL_set1_host(ssl, job->host);
-    if (SSL_connect(ssl) <= 0) {
+    if (!ssl || !SSL_set_fd(ssl, fd) || !SSL_set_tlsext_host_name(ssl, job->host) ||
+        !SSL_set1_host(ssl, job->host) || SSL_connect(ssl) <= 0) {
         snprintf(job->err, sizeof(job->err), "TLS handshake failed for %s", job->host);
         SSL_free(ssl);
         close(fd);
@@ -217,20 +228,29 @@ static void *http_worker(void *arg) {
 
     size_t cap = 16384, len = 0;
     char *raw = malloc(cap);
-    for (;;) {
-        if (len + 4096 > cap) {
+    while (raw) {
+        if (len + 4096 + 1 > cap) {
+            char *larger = cap < MAX_RESPONSE ? realloc(raw, cap * 2) : NULL;
+            if (!larger) {
+                free(raw);
+                raw = NULL;
+                break;
+            }
+            raw = larger;
             cap *= 2;
-            raw = realloc(raw, cap);
         }
         int n = SSL_read(ssl, raw + len, 4096);
         if (n <= 0) break;
         len += (size_t)n;
     }
-    raw[len] = '\0';
 
-    SSL_shutdown(ssl);
     SSL_free(ssl);
     close(fd);
+    if (!raw) {
+        snprintf(job->err, sizeof(job->err), "could not buffer response from %s", job->host);
+        return NULL;
+    }
+    raw[len] = '\0';
 
     char *hdr_end = strstr(raw, "\r\n\r\n");
     if (!hdr_end) {
@@ -257,11 +277,11 @@ static void *http_worker(void *arg) {
         job->body = decode_chunked(body_start, body_len);
     } else {
         job->body = malloc(body_len + 1);
-        memcpy(job->body, body_start, body_len);
-        job->body[body_len] = '\0';
+        if (job->body) memcpy(job->body, body_start, body_len + 1);
     }
     free(raw);
     job->ok = (job->body != NULL);
+    if (!job->ok) snprintf(job->err, sizeof(job->err), "invalid or oversized response");
     return NULL;
 }
 
@@ -343,16 +363,18 @@ static void format_row_times(Row *r, time_t reset_epoch, time_t now, long dur_se
     long rem = (long)(reset_epoch - now);
     if (rem < 0) rem = 0;
     if (dur_secs > 0) {
-        long pct = (rem * 100 + dur_secs / 2) / dur_secs;
-        if (pct > 100) pct = 100;
+        long pct = rem >= dur_secs ? 100 : lround(100.0 * rem / dur_secs);
         snprintf(r->time_left, sizeof(r->time_left), "%ld%%", pct);
     } else {
         snprintf(r->time_left, sizeof(r->time_left), "-");
     }
 
     struct tm local_tm;
-    localtime_r(&reset_epoch, &local_tm);
-    char datebuf[24];
+    char datebuf[24] = "-";
+    if (!localtime_r(&reset_epoch, &local_tm)) {
+        format_row_times(r, 0, now, dur_secs);
+        return;
+    }
     strftime(datebuf, sizeof(datebuf), "%b %d %H:%M", &local_tm);
 
     long days = rem / 86400;
@@ -372,10 +394,9 @@ static void parse_claude(const char *json, time_t now, Row *rows, int *nrows) {
         const char *key;
         const char *label;
         long dur_secs;
-        int is_weekly;
     } specs[2] = {
-        {"seven_day", "Weekly", 604800, 1},
-        {"five_hour", "5h",     18000,  0},
+        {"seven_day", "Weekly", 604800},
+        {"five_hour", "5h",     18000},
     };
     const char *end = json + strlen(json);
     for (int i = 0; i < 2; i++) {
@@ -392,11 +413,8 @@ static void parse_claude(const char *json, time_t now, Row *rows, int *nrows) {
 
         Row r = {0};
         snprintf(r.window, sizeof(r.window), "%s", specs[i].label);
-        r.is_weekly = specs[i].is_weekly;
         snprintf(r.tool, sizeof(r.tool), "claude");
-        long left = 100 - lround(used);
-        if (left < 0) left = 0;
-        if (left > 100) left = 100;
+        long left = 100 - lround(fmin(100.0, fmax(0.0, used)));
         r.left_pct = left;
         snprintf(r.left, sizeof(r.left), "%ld%%", left);
         format_row_times(&r, parse_iso8601_utc(reset_str), now, specs[i].dur_secs);
@@ -421,21 +439,21 @@ static void parse_codex(const char *json, time_t now, Row *rows, int *nrows) {
         double used = 0, dur = 0, reset_at = 0;
         if (!json_read_double(json_find_key(w, w_end, "used_percent"), &used)) continue;
         if (!json_read_double(json_find_key(w, w_end, "limit_window_seconds"), &dur)) continue;
-        if (!json_read_double(json_find_key(w, w_end, "reset_at"), &reset_at)) continue;
+        json_read_double(json_find_key(w, w_end, "reset_at"), &reset_at);
+        if (dur <= 0 || dur >= (double)LONG_MAX) continue;
+        if (reset_at <= 0 || reset_at >= (double)LONG_MAX) reset_at = 0;
 
         Row r = {0};
         long durs = (long)dur;
         if (durs == 604800) {
             snprintf(r.window, sizeof(r.window), "Weekly");
-            r.is_weekly = 1;
         } else if (durs == 18000) {
             snprintf(r.window, sizeof(r.window), "5h");
         } else {
             snprintf(r.window, sizeof(r.window), "%ldm", durs / 60);
         }
         snprintf(r.tool, sizeof(r.tool), "codex");
-        long left = 100 - lround(used);
-        if (left < 0) left = 0;
+        long left = 100 - lround(fmin(100.0, fmax(0.0, used)));
         r.left_pct = left;
         snprintf(r.left, sizeof(r.left), "%ld%%", left);
         format_row_times(&r, (time_t)reset_at, now, durs);
@@ -480,13 +498,12 @@ static void parse_agy(const char *json, time_t now, Row *rows, int *nrows) {
             p = g_end;
             continue;
         }
-        const char *tool_name = "agy";
 
         const char *buckets = json_find_key(p, g_end, "buckets");
         if (buckets && *buckets == '[') {
             const char *b_arr_end = json_match_brace(buckets, g_end);
             const char *bp = buckets + 1;
-            while (bp < b_arr_end) {
+            while (b_arr_end && bp < b_arr_end && *nrows < MAX_ROWS) {
                 bp = skip_ws(bp);
                 if (*bp != '{') { bp++; continue; }
                 const char *b_end = json_match_brace(bp, b_arr_end);
@@ -500,12 +517,11 @@ static void parse_agy(const char *json, time_t now, Row *rows, int *nrows) {
                 json_read_str(rtime, reset_str, sizeof(reset_str));
                 const char *rfrac = json_find_key(bp, b_end, "remainingFraction");
                 if (!rfrac) rfrac = json_find_key(bp, b_end, "remaining_fraction");
-                if (json_read_double(rfrac, &rem_frac)) {
+                if (win[0] && json_read_double(rfrac, &rem_frac)) {
                     Row r = {0};
                     long durs = 0;
                     if (strcmp(win, "weekly") == 0) {
                         snprintf(r.window, sizeof(r.window), "Weekly");
-                        r.is_weekly = 1;
                         durs = 604800;
                     } else if (strcmp(win, "5h") == 0) {
                         snprintf(r.window, sizeof(r.window), "5h");
@@ -513,9 +529,8 @@ static void parse_agy(const char *json, time_t now, Row *rows, int *nrows) {
                     } else {
                         snprintf(r.window, sizeof(r.window), "%s", win);
                     }
-                    snprintf(r.tool, sizeof(r.tool), "%s", tool_name);
-                    long left = lround(rem_frac * 100.0);
-                    if (left < 0) left = 0;
+                    snprintf(r.tool, sizeof(r.tool), "agy");
+                    long left = lround(fmin(1.0, fmax(0.0, rem_frac)) * 100.0);
                     r.left_pct = left;
                     snprintf(r.left, sizeof(r.left), "%ld%%", left);
                     format_row_times(&r, parse_iso8601_utc(reset_str), now, durs);
@@ -560,14 +575,17 @@ static char *run_cmd_capture(const char *cmd, int timeout_sec, int *exit_code) {
     char *buf = malloc(cap);
     if (!buf) {
         kill(-pid, SIGKILL);
-        waitpid(pid, NULL, 0);
+        kill(pid, SIGKILL);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
         close(pfd[0]);
         return NULL;
     }
 
     struct timespec start;
     clock_gettime(CLOCK_MONOTONIC, &start);
-    int timed_out = 0;
+    int failed = 0;
+    int eof = 0;
+    int st = 0;
     for (;;) {
         struct timespec now_ts;
         clock_gettime(CLOCK_MONOTONIC, &now_ts);
@@ -575,47 +593,54 @@ static char *run_cmd_capture(const char *cmd, int timeout_sec, int *exit_code) {
                           (now_ts.tv_nsec - start.tv_nsec) / 1000000L;
         long rem_ms = (long)timeout_sec * 1000L - elapsed_ms;
         if (rem_ms <= 0) {
-            timed_out = 1;
+            failed = 1;
             break;
         }
-        struct pollfd pf = {.fd = pfd[0], .events = POLLIN};
-        int pr = poll(&pf, 1, (int)(rem_ms > 250 ? 250 : rem_ms));
-        if (pr < 0 && errno == EINTR) continue;
-        if (pr > 0) {
-            for (;;) {
-                if (len + 1024 > cap) {
-                    cap *= 2;
-                    char *nb = realloc(buf, cap);
-                    if (!nb) {
-                        timed_out = 1;
-                        break;
-                    }
-                    buf = nb;
-                }
-                ssize_t n = read(pfd[0], buf + len, cap - len - 1);
-                if (n > 0) {
-                    len += (size_t)n;
-                } else if (n == 0) {
-                    goto done_read;
-                } else {
-                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-                    goto done_read;
-                }
+        int delay_ms = (int)(rem_ms > 100 ? 100 : rem_ms);
+        if (eof) {
+            pid_t waited = waitpid(pid, &st, WNOHANG);
+            if (waited == pid) break;
+            if (waited < 0 && errno != EINTR) {
+                failed = 1;
+                break;
             }
-            if (timed_out) break;
+            poll(NULL, 0, delay_ms);
+            continue;
+        }
+
+        struct pollfd pf = {.fd = pfd[0], .events = POLLIN};
+        int pr = poll(&pf, 1, delay_ms);
+        if (pr == 0 || (pr < 0 && errno == EINTR)) continue;
+        if (pr < 0) {
+            failed = 1;
+            break;
+        }
+        if (len + 1024 > cap) {
+            char *larger = cap < MAX_RESPONSE ? realloc(buf, cap * 2) : NULL;
+            if (!larger) {
+                failed = 1;
+                break;
+            }
+            buf = larger;
+            cap *= 2;
+        }
+        ssize_t n = read(pfd[0], buf + len, cap - len - 1);
+        if (n > 0) len += (size_t)n;
+        else if (n == 0) eof = 1;
+        else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+            failed = 1;
+            break;
         }
     }
 
-done_read:
     close(pfd[0]);
-    if (timed_out) {
+    if (failed) {
         kill(-pid, SIGKILL);
-        waitpid(pid, NULL, 0);
+        kill(pid, SIGKILL);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
         free(buf);
         return NULL;
     }
-    int st = 0;
-    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     if (exit_code) *exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : 1;
     buf[len] = '\0';
     return buf;
@@ -645,7 +670,7 @@ static int load_claude_req(const char *home, char *req, size_t req_sz, int *has_
     char tok[4096] = "";
     const char *end = auth + strlen(auth);
     const char *oauth = json_find_key(auth, end, "claudeAiOauth");
-    if (oauth) {
+    if (oauth && *oauth == '{') {
         const char *o_end = json_match_brace(oauth, end);
         if (o_end) {
             json_read_str(json_find_key(oauth, o_end, "accessToken"), tok, sizeof(tok));
@@ -666,8 +691,12 @@ static int load_claude_req(const char *home, char *req, size_t req_sz, int *has_
 }
 
 static int load_codex_req(const char *home, char *req, size_t req_sz, int *has_file) {
-    char path[512];
-    snprintf(path, sizeof(path), "%s/.codex/auth.json", home);
+    char path[4096];
+    const char *codex_home = getenv("CODEX_HOME");
+    int path_len = codex_home && *codex_home
+        ? snprintf(path, sizeof(path), "%s/auth.json", codex_home)
+        : snprintf(path, sizeof(path), "%s/.codex/auth.json", home);
+    if (path_len < 0 || (size_t)path_len >= sizeof(path)) return 0;
     char *auth = read_file_str(path);
     if (!auth) {
         if (has_file) *has_file = 0;
@@ -677,7 +706,7 @@ static int load_codex_req(const char *home, char *req, size_t req_sz, int *has_f
     char tok[4096] = "", acc[128] = "";
     const char *end = auth + strlen(auth);
     const char *tokens = json_find_key(auth, end, "tokens");
-    if (tokens) {
+    if (tokens && *tokens == '{') {
         const char *t_end = json_match_brace(tokens, end);
         if (t_end) {
             json_read_str(json_find_key(tokens, t_end, "access_token"), tok, sizeof(tok));
@@ -709,7 +738,7 @@ static int load_agy_req(const char *home, char *req, size_t req_sz, int *has_fil
     char tok[4096] = "";
     const char *end = auth + strlen(auth);
     const char *atoken = json_find_key(auth, end, "token");
-    if (atoken) {
+    if (atoken && *atoken == '{') {
         const char *at_end = json_match_brace(atoken, end);
         if (at_end) {
             json_read_str(json_find_key(atoken, at_end, "access_token"), tok, sizeof(tok));
@@ -727,50 +756,6 @@ static int load_agy_req(const char *home, char *req, size_t req_sz, int *has_fil
              "Connection: close\r\n\r\n{}",
              tok);
     return 1;
-}
-
-static void retry_http_job(HttpJob *job) {
-    free(job->body);
-    job->body = NULL;
-    job->ok = 0;
-    job->status = 0;
-    job->err[0] = '\0';
-    http_worker(job);
-}
-
-static void fallback_claude(const char *home, HttpJob *job, char *req, size_t req_sz) {
-    int rc = 1;
-    free(run_cmd_capture("claude auth status", 5, &rc));
-    if (rc != 0) {
-        if (!job->err[0]) snprintf(job->err, sizeof(job->err), "claude not logged in");
-        return;
-    }
-    free(run_cmd_capture(
-        "claude -p --no-session-persistence --tools \"\" --strict-mcp-config "
-        "--disable-slash-commands --setting-sources user --model haiku ok",
-        20, &rc));
-    if (load_claude_req(home, req, req_sz, NULL)) {
-        retry_http_job(job);
-    } else if (!job->err[0]) {
-        snprintf(job->err, sizeof(job->err), "failed to reload token");
-    }
-}
-
-static void fallback_codex(const char *home, HttpJob *job, char *req, size_t req_sz) {
-    int rc = 1;
-    free(run_cmd_capture("codex login status", 5, &rc));
-    if (rc != 0) {
-        if (!job->err[0]) snprintf(job->err, sizeof(job->err), "codex not logged in");
-        return;
-    }
-    free(run_cmd_capture(
-        "codex exec --ephemeral --skip-git-repo-check --ignore-user-config --ignore-rules ok",
-        20, &rc));
-    if (load_codex_req(home, req, req_sz, NULL)) {
-        retry_http_job(job);
-    } else if (!job->err[0]) {
-        snprintf(job->err, sizeof(job->err), "failed to reload token");
-    }
 }
 
 static void fallback_agy(HttpJob *job) {
@@ -796,71 +781,76 @@ int main(void) {
     int run_codex = load_codex_req(home, codex_req, sizeof(codex_req), &has_codex);
     int run_agy = load_agy_req(home, agy_req, sizeof(agy_req), &has_agy);
 
+    HttpJob job_agy = {.host = "cloudcode-pa.googleapis.com", .request = agy_req};
+    if (!run_agy) {
+        fallback_agy(&job_agy);
+        has_agy = has_agy || job_agy.ok;
+    }
+
     if (!has_claude && !has_codex && !has_agy) {
         fprintf(stderr, "error: failed to read auth files\n");
         return 1;
     }
 
+    signal(SIGPIPE, SIG_IGN);
     g_ssl_ctx = SSL_CTX_new(TLS_client_method());
-    SSL_CTX_set_default_verify_paths(g_ssl_ctx);
+    if (!g_ssl_ctx || !SSL_CTX_set_default_verify_paths(g_ssl_ctx)) {
+        fprintf(stderr, "error: could not initialize TLS trust store\n");
+        SSL_CTX_free(g_ssl_ctx);
+        free(job_agy.body);
+        return 1;
+    }
     SSL_CTX_set_verify(g_ssl_ctx, SSL_VERIFY_PEER, NULL);
 
     HttpJob job_claude = {.host = "api.anthropic.com", .request = claude_req};
     HttpJob job_codex = {.host = "chatgpt.com", .request = codex_req};
-    HttpJob job_agy = {.host = "cloudcode-pa.googleapis.com", .request = agy_req};
-
-    pthread_t t_claude, t_codex, t_agy;
-    if (run_claude) pthread_create(&t_claude, NULL, http_worker, &job_claude);
-    if (run_codex) pthread_create(&t_codex, NULL, http_worker, &job_codex);
-    if (run_agy) pthread_create(&t_agy, NULL, http_worker, &job_agy);
-
-    if (run_claude) pthread_join(t_claude, NULL);
-    if (run_codex) pthread_join(t_codex, NULL);
-    if (run_agy) pthread_join(t_agy, NULL);
-
-    if (has_claude && (!run_claude || (!job_claude.ok && (job_claude.status == 401 || job_claude.status == 403)))) {
-        run_claude = 1;
-        fallback_claude(home, &job_claude, claude_req, sizeof(claude_req));
+    HttpJob *jobs[] = {&job_claude, &job_codex, &job_agy};
+    int requested[] = {run_claude, run_codex, run_agy};
+    int started[3] = {0};
+    pthread_t threads[3];
+    for (int i = 0; i < 3; i++) {
+        if (requested[i]) {
+            started[i] = pthread_create(&threads[i], NULL, http_worker, jobs[i]) == 0;
+            if (!started[i]) snprintf(jobs[i]->err, sizeof(jobs[i]->err), "could not start request");
+        }
     }
-    if (has_codex && (!run_codex || (!job_codex.ok && (job_codex.status == 401 || job_codex.status == 403)))) {
-        run_codex = 1;
-        fallback_codex(home, &job_codex, codex_req, sizeof(codex_req));
+    for (int i = 0; i < 3; i++) {
+        if (started[i]) pthread_join(threads[i], NULL);
     }
-    if (has_agy && (!run_agy || (!job_agy.ok && job_agy.status >= 400))) {
-        run_agy = 1;
+
+    if (run_agy && !job_agy.ok && job_agy.status >= 400) {
         fallback_agy(&job_agy);
     }
 
     time_t now = time(NULL);
-    Row rows[32];
+    Row rows[MAX_ROWS];
     int nrows = 0;
+    int all_ok = 1;
 
-    if (run_claude) {
-        if (job_claude.ok) {
-            parse_claude(job_claude.body, now, rows, &nrows);
-        } else {
-            fprintf(stderr, "error: claude: %s\n", job_claude.err);
-        }
-    }
-    if (run_codex) {
-        if (job_codex.ok) {
-            parse_codex(job_codex.body, now, rows, &nrows);
-        } else {
-            fprintf(stderr, "error: codex: %s\n", job_codex.err);
-        }
-    }
-    if (run_agy) {
-        if (job_agy.ok) {
-            parse_agy(job_agy.body, now, rows, &nrows);
-        } else {
-            fprintf(stderr, "error: agy: %s\n", job_agy.err);
-        }
+    static const struct {
+        const char *name;
+        void (*parse)(const char *, time_t, Row *, int *);
+    } providers[] = {{"claude", parse_claude}, {"codex", parse_codex}, {"agy", parse_agy}};
+    int present[] = {has_claude, has_codex, has_agy};
+    for (int i = 0; i < 3; i++) {
+        if (!present[i]) continue;
+        int before = nrows;
+        if (jobs[i]->ok) providers[i].parse(jobs[i]->body, now, rows, &nrows);
+        if (before != nrows) continue;
+
+        const char *err = !requested[i] && i != 2 ? "no usable access token"
+                        : jobs[i]->ok ? "response contained no supported quota windows"
+                        : jobs[i]->err;
+        fprintf(stderr, "error: %s: %s\n", providers[i].name, err);
+        all_ok = 0;
     }
 
     free(job_claude.body);
     free(job_codex.body);
     free(job_agy.body);
     SSL_CTX_free(g_ssl_ctx);
+
+    if (nrows == 0) return 1;
 
     const char *hdr[4] = {"Tool", "Left", "Time Left", "Resets"};
     int w[4] = {(int)strlen(hdr[0]), (int)strlen(hdr[1]),
@@ -892,34 +882,35 @@ int main(void) {
     }
     printf("%s\n", rst);
 
+    int printed[MAX_ROWS] = {0};
     int any_printed = 0;
-    for (int pass = 0; pass <= 1; pass++) {
-        int printed_hdr = 0;
+    for (int pass = 0; pass < 3; pass++) {
         for (int i = 0; i < nrows; i++) {
-            if (rows[i].is_weekly != pass) continue;
-            if (!printed_hdr) {
-                if (any_printed) putchar('\n');
-                printf("%s%s%s\n", bold, pass ? "Weekly" : "5h", rst);
-                printed_hdr = 1;
-                any_printed = 1;
+            const char *window = rows[i].window;
+            int order = strcmp(window, "5h") == 0 ? 0 : strcmp(window, "Weekly") == 0 ? 2 : 1;
+            if (printed[i] || order != pass) continue;
+            if (any_printed) putchar('\n');
+            printf("%s%s%s\n", bold, window, rst);
+            any_printed = 1;
+            for (int j = i; j < nrows; j++) {
+                if (strcmp(rows[j].window, window) != 0) continue;
+                printed[j] = 1;
+                const char *bar_col = "";
+                if (color) {
+                    bar_col = (rows[j].left_pct >= 50) ? "\033[38;2;96;165;250m"
+                            : (rows[j].left_pct >= 20) ? "\033[38;2;251;191;36m"
+                            : "\033[38;2;248;113;113m";
+                }
+                char bar[128];
+                make_bar(rows[j].left_pct, color, bar_col, bar, sizeof(bar));
+                printf("%-*s  %s  %*s  %*s  %-*s\n",
+                       w[0], rows[j].tool,
+                       bar,
+                       w[1], rows[j].left,
+                       w[2], rows[j].time_left,
+                       w[3], rows[j].resets);
             }
-            const char *bar_col = "";
-            if (color) {
-                bar_col = (rows[i].left_pct >= 50) ? "\033[38;2;96;165;250m"
-                        : (rows[i].left_pct >= 20) ? "\033[38;2;251;191;36m"
-                        : "\033[38;2;248;113;113m";
-            }
-            char bar[128];
-            make_bar(rows[i].left_pct, color, bar_col, bar, sizeof(bar));
-            printf("%-*s  %s  %*s  %*s  %-*s\n",
-                   w[0], rows[i].tool,
-                   bar,
-                   w[1], rows[i].left,
-                   w[2], rows[i].time_left,
-                   w[3], rows[i].resets);
         }
     }
-
-    int all_ok = (!run_claude || job_claude.ok) && (!run_codex || job_codex.ok) && (!run_agy || job_agy.ok);
-    return (nrows > 0 && all_ok) ? 0 : 1;
+    return all_ok ? 0 : 1;
 }
