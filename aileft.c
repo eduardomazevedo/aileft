@@ -1,16 +1,21 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <netdb.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -30,6 +35,7 @@ typedef struct {
     const char *request;
     char *body;
     int ok;
+    int status;
     char err[128];
 } HttpJob;
 
@@ -235,10 +241,12 @@ static void *http_worker(void *arg) {
 
     int status = 0;
     if (sscanf(raw, "HTTP/%*d.%*d %d", &status) != 1 || status < 200 || status >= 300) {
+        job->status = status;
         snprintf(job->err, sizeof(job->err), "HTTP %d from %s", status, job->host);
         free(raw);
         return NULL;
     }
+    job->status = status;
 
     *hdr_end = '\0';
     int is_chunked = (strcasestr(raw, "Transfer-Encoding: chunked") != NULL);
@@ -438,8 +446,23 @@ static void parse_codex(const char *json, time_t now, Row *rows, int *nrows) {
 static void parse_agy(const char *json, time_t now, Row *rows, int *nrows) {
     const char *end = json + strlen(json);
     const char *groups = json_find_key(json, end, "groups");
+    const char *groups_scope_end = end;
+    if (!groups || *groups != '[') {
+        const char *cmd = json_find_key(json, end, "command");
+        if (cmd && *cmd == '{') {
+            const char *cmd_end = json_match_brace(cmd, end);
+            const char *data = cmd_end ? json_find_key(cmd, cmd_end, "data") : NULL;
+            if (data && *data == '{') {
+                const char *data_end = json_match_brace(data, cmd_end);
+                if (data_end) {
+                    groups = json_find_key(data, data_end, "groups");
+                    groups_scope_end = data_end;
+                }
+            }
+        }
+    }
     if (!groups || *groups != '[') return;
-    const char *groups_end = json_match_brace(groups, end);
+    const char *groups_end = json_match_brace(groups, groups_scope_end);
     if (!groups_end) return;
 
     const char *p = groups + 1;
@@ -450,7 +473,9 @@ static void parse_agy(const char *json, time_t now, Row *rows, int *nrows) {
         if (!g_end) break;
 
         char dname[64] = "";
-        json_read_str(json_find_key(p, g_end, "displayName"), dname, sizeof(dname));
+        const char *dval = json_find_key(p, g_end, "displayName");
+        if (!dval) dval = json_find_key(p, g_end, "name");
+        json_read_str(dval, dname, sizeof(dname));
         if (strcasestr(dname, "Gemini") == NULL) {
             p = g_end;
             continue;
@@ -470,8 +495,12 @@ static void parse_agy(const char *json, time_t now, Row *rows, int *nrows) {
                 char win[16] = "", reset_str[48] = "";
                 double rem_frac = 0;
                 json_read_str(json_find_key(bp, b_end, "window"), win, sizeof(win));
-                json_read_str(json_find_key(bp, b_end, "resetTime"), reset_str, sizeof(reset_str));
-                if (json_read_double(json_find_key(bp, b_end, "remainingFraction"), &rem_frac)) {
+                const char *rtime = json_find_key(bp, b_end, "resetTime");
+                if (!rtime) rtime = json_find_key(bp, b_end, "reset_time");
+                json_read_str(rtime, reset_str, sizeof(reset_str));
+                const char *rfrac = json_find_key(bp, b_end, "remainingFraction");
+                if (!rfrac) rfrac = json_find_key(bp, b_end, "remaining_fraction");
+                if (json_read_double(rfrac, &rem_frac)) {
                     Row r = {0};
                     long durs = 0;
                     if (strcmp(win, "weekly") == 0) {
@@ -499,119 +528,277 @@ static void parse_agy(const char *json, time_t now, Row *rows, int *nrows) {
     }
 }
 
+static char *run_cmd_capture(const char *cmd, int timeout_sec, int *exit_code) {
+    int pfd[2];
+    if (pipe(pfd) != 0) return NULL;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return NULL;
+    }
+    if (pid == 0) {
+        setsid();
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            dup2(dn, STDERR_FILENO);
+            if (dn > STDERR_FILENO) close(dn);
+        }
+        dup2(pfd[1], STDOUT_FILENO);
+        close(pfd[0]);
+        close(pfd[1]);
+        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+        _exit(127);
+    }
+
+    close(pfd[1]);
+    fcntl(pfd[0], F_SETFL, O_NONBLOCK);
+
+    size_t cap = 4096, len = 0;
+    char *buf = malloc(cap);
+    if (!buf) {
+        kill(-pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+        close(pfd[0]);
+        return NULL;
+    }
+
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    int timed_out = 0;
+    for (;;) {
+        struct timespec now_ts;
+        clock_gettime(CLOCK_MONOTONIC, &now_ts);
+        long elapsed_ms = (now_ts.tv_sec - start.tv_sec) * 1000L +
+                          (now_ts.tv_nsec - start.tv_nsec) / 1000000L;
+        long rem_ms = (long)timeout_sec * 1000L - elapsed_ms;
+        if (rem_ms <= 0) {
+            timed_out = 1;
+            break;
+        }
+        struct pollfd pf = {.fd = pfd[0], .events = POLLIN};
+        int pr = poll(&pf, 1, (int)(rem_ms > 250 ? 250 : rem_ms));
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr > 0) {
+            for (;;) {
+                if (len + 1024 > cap) {
+                    cap *= 2;
+                    char *nb = realloc(buf, cap);
+                    if (!nb) {
+                        timed_out = 1;
+                        break;
+                    }
+                    buf = nb;
+                }
+                ssize_t n = read(pfd[0], buf + len, cap - len - 1);
+                if (n > 0) {
+                    len += (size_t)n;
+                } else if (n == 0) {
+                    goto done_read;
+                } else {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                    goto done_read;
+                }
+            }
+            if (timed_out) break;
+        }
+    }
+
+done_read:
+    close(pfd[0]);
+    if (timed_out) {
+        kill(-pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+        free(buf);
+        return NULL;
+    }
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    if (exit_code) *exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+    buf[len] = '\0';
+    return buf;
+}
+
 static char *read_claude_creds(const char *home) {
     char claude_path[512];
     snprintf(claude_path, sizeof(claude_path), "%s/.claude/.credentials.json", home);
     char *data = read_file_str(claude_path);
     if (data) return data;
 #ifdef __APPLE__
-    FILE *p = popen("security find-generic-password -s 'Claude Code-credentials' -w 2>/dev/null", "r");
-    if (!p) return NULL;
-    char *buf = malloc(16384);
-    if (!buf) {
-        pclose(p);
-        return NULL;
-    }
-    size_t n = fread(buf, 1, 16383, p);
-    pclose(p);
-    if (n == 0) {
-        free(buf);
-        return NULL;
-    }
-    buf[n] = '\0';
-    return buf;
-#else
-    return NULL;
+    int rc = 1;
+    char *buf = run_cmd_capture("security find-generic-password -s 'Claude Code-credentials' -w", 5, &rc);
+    if (buf && rc == 0 && buf[0]) return buf;
+    free(buf);
 #endif
+    return NULL;
+}
+
+static int load_claude_req(const char *home, char *req, size_t req_sz, int *has_file) {
+    char *auth = read_claude_creds(home);
+    if (!auth) {
+        if (has_file) *has_file = 0;
+        return 0;
+    }
+    if (has_file) *has_file = 1;
+    char tok[4096] = "";
+    const char *end = auth + strlen(auth);
+    const char *oauth = json_find_key(auth, end, "claudeAiOauth");
+    if (oauth) {
+        const char *o_end = json_match_brace(oauth, end);
+        if (o_end) {
+            json_read_str(json_find_key(oauth, o_end, "accessToken"), tok, sizeof(tok));
+        }
+    }
+    free(auth);
+    if (!tok[0]) return 0;
+    snprintf(req, req_sz,
+             "GET /api/oauth/usage HTTP/1.1\r\n"
+             "Host: api.anthropic.com\r\n"
+             "Authorization: Bearer %s\r\n"
+             "anthropic-beta: oauth-2025-04-20\r\n"
+             "User-Agent: claude-code/2.1.348\r\n"
+             "Content-Type: application/json\r\n"
+             "Connection: close\r\n\r\n",
+             tok);
+    return 1;
+}
+
+static int load_codex_req(const char *home, char *req, size_t req_sz, int *has_file) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/.codex/auth.json", home);
+    char *auth = read_file_str(path);
+    if (!auth) {
+        if (has_file) *has_file = 0;
+        return 0;
+    }
+    if (has_file) *has_file = 1;
+    char tok[4096] = "", acc[128] = "";
+    const char *end = auth + strlen(auth);
+    const char *tokens = json_find_key(auth, end, "tokens");
+    if (tokens) {
+        const char *t_end = json_match_brace(tokens, end);
+        if (t_end) {
+            json_read_str(json_find_key(tokens, t_end, "access_token"), tok, sizeof(tok));
+            json_read_str(json_find_key(tokens, t_end, "account_id"), acc, sizeof(acc));
+        }
+    }
+    free(auth);
+    if (!tok[0]) return 0;
+    snprintf(req, req_sz,
+             "GET /backend-api/wham/usage HTTP/1.1\r\n"
+             "Host: chatgpt.com\r\n"
+             "Authorization: Bearer %s\r\n"
+             "ChatGPT-Account-Id: %s\r\n"
+             "User-Agent: codex-cli\r\n"
+             "Connection: close\r\n\r\n",
+             tok, acc);
+    return 1;
+}
+
+static int load_agy_req(const char *home, char *req, size_t req_sz, int *has_file) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/.gemini/antigravity-cli/antigravity-oauth-token", home);
+    char *auth = read_file_str(path);
+    if (!auth) {
+        if (has_file) *has_file = 0;
+        return 0;
+    }
+    if (has_file) *has_file = 1;
+    char tok[4096] = "";
+    const char *end = auth + strlen(auth);
+    const char *atoken = json_find_key(auth, end, "token");
+    if (atoken) {
+        const char *at_end = json_match_brace(atoken, end);
+        if (at_end) {
+            json_read_str(json_find_key(atoken, at_end, "access_token"), tok, sizeof(tok));
+        }
+    }
+    free(auth);
+    if (!tok[0]) return 0;
+    snprintf(req, req_sz,
+             "POST /v1internal:retrieveUserQuotaSummary HTTP/1.1\r\n"
+             "Host: cloudcode-pa.googleapis.com\r\n"
+             "Authorization: Bearer %s\r\n"
+             "Content-Type: application/json\r\n"
+             "User-Agent: antigravity\r\n"
+             "Content-Length: 2\r\n"
+             "Connection: close\r\n\r\n{}",
+             tok);
+    return 1;
+}
+
+static void retry_http_job(HttpJob *job) {
+    free(job->body);
+    job->body = NULL;
+    job->ok = 0;
+    job->status = 0;
+    job->err[0] = '\0';
+    http_worker(job);
+}
+
+static void fallback_claude(const char *home, HttpJob *job, char *req, size_t req_sz) {
+    int rc = 1;
+    free(run_cmd_capture("claude auth status", 5, &rc));
+    if (rc != 0) {
+        if (!job->err[0]) snprintf(job->err, sizeof(job->err), "claude not logged in");
+        return;
+    }
+    free(run_cmd_capture(
+        "claude -p --no-session-persistence --tools \"\" --strict-mcp-config "
+        "--disable-slash-commands --setting-sources user --model haiku ok",
+        20, &rc));
+    if (load_claude_req(home, req, req_sz, NULL)) {
+        retry_http_job(job);
+    } else if (!job->err[0]) {
+        snprintf(job->err, sizeof(job->err), "failed to reload token");
+    }
+}
+
+static void fallback_codex(const char *home, HttpJob *job, char *req, size_t req_sz) {
+    int rc = 1;
+    free(run_cmd_capture("codex login status", 5, &rc));
+    if (rc != 0) {
+        if (!job->err[0]) snprintf(job->err, sizeof(job->err), "codex not logged in");
+        return;
+    }
+    free(run_cmd_capture(
+        "codex exec --ephemeral --skip-git-repo-check --ignore-user-config --ignore-rules ok",
+        20, &rc));
+    if (load_codex_req(home, req, req_sz, NULL)) {
+        retry_http_job(job);
+    } else if (!job->err[0]) {
+        snprintf(job->err, sizeof(job->err), "failed to reload token");
+    }
+}
+
+static void fallback_agy(HttpJob *job) {
+    int rc = 1;
+    char *out = run_cmd_capture("agy usage --json", 15, &rc);
+    if (out && rc == 0 && strstr(out, "\"groups\"") != NULL) {
+        free(job->body);
+        job->body = out;
+        job->ok = 1;
+        return;
+    }
+    free(out);
+    if (!job->err[0]) snprintf(job->err, sizeof(job->err), "agy fallback failed");
 }
 
 int main(void) {
     const char *home = getenv("HOME");
     if (!home) return 1;
 
-    char codex_path[512], agy_path[512];
-    snprintf(codex_path, sizeof(codex_path), "%s/.codex/auth.json", home);
-    snprintf(agy_path, sizeof(agy_path), "%s/.gemini/antigravity-cli/antigravity-oauth-token", home);
+    char claude_req[8192], codex_req[8192], agy_req[8192];
+    int has_claude = 0, has_codex = 0, has_agy = 0;
+    int run_claude = load_claude_req(home, claude_req, sizeof(claude_req), &has_claude);
+    int run_codex = load_codex_req(home, codex_req, sizeof(codex_req), &has_codex);
+    int run_agy = load_agy_req(home, agy_req, sizeof(agy_req), &has_agy);
 
-    char *claude_auth = read_claude_creds(home);
-    char *codex_auth = read_file_str(codex_path);
-    char *agy_auth = read_file_str(agy_path);
-    if (!claude_auth && !codex_auth && !agy_auth) {
+    if (!has_claude && !has_codex && !has_agy) {
         fprintf(stderr, "error: failed to read auth files\n");
         return 1;
-    }
-
-    char claude_tok[4096] = "", codex_tok[4096] = "", codex_acc[128] = "", agy_tok[4096] = "";
-    if (claude_auth) {
-        const char *cl_end = claude_auth + strlen(claude_auth);
-        const char *oauth = json_find_key(claude_auth, cl_end, "claudeAiOauth");
-        if (oauth) {
-            const char *o_end = json_match_brace(oauth, cl_end);
-            if (o_end) {
-                json_read_str(json_find_key(oauth, o_end, "accessToken"), claude_tok, sizeof(claude_tok));
-            }
-        }
-    }
-
-    if (codex_auth) {
-        const char *c_end = codex_auth + strlen(codex_auth);
-        const char *tokens = json_find_key(codex_auth, c_end, "tokens");
-        if (tokens) {
-            const char *t_end = json_match_brace(tokens, c_end);
-            if (t_end) {
-                json_read_str(json_find_key(tokens, t_end, "access_token"), codex_tok, sizeof(codex_tok));
-                json_read_str(json_find_key(tokens, t_end, "account_id"), codex_acc, sizeof(codex_acc));
-            }
-        }
-    }
-
-    if (agy_auth) {
-        const char *a_end = agy_auth + strlen(agy_auth);
-        const char *atoken = json_find_key(agy_auth, a_end, "token");
-        if (atoken) {
-            const char *at_end = json_match_brace(atoken, a_end);
-            if (at_end) {
-                json_read_str(json_find_key(atoken, at_end, "access_token"), agy_tok, sizeof(agy_tok));
-            }
-        }
-    }
-
-    free(claude_auth);
-    free(codex_auth);
-    free(agy_auth);
-
-    char claude_req[8192], codex_req[8192], agy_req[8192];
-    if (claude_tok[0]) {
-        snprintf(claude_req, sizeof(claude_req),
-                 "GET /api/oauth/usage HTTP/1.1\r\n"
-                 "Host: api.anthropic.com\r\n"
-                 "Authorization: Bearer %s\r\n"
-                 "anthropic-beta: oauth-2025-04-20\r\n"
-                 "User-Agent: claude-code/2.1.348\r\n"
-                 "Content-Type: application/json\r\n"
-                 "Connection: close\r\n\r\n",
-                 claude_tok);
-    }
-    if (codex_tok[0]) {
-        snprintf(codex_req, sizeof(codex_req),
-                 "GET /backend-api/wham/usage HTTP/1.1\r\n"
-                 "Host: chatgpt.com\r\n"
-                 "Authorization: Bearer %s\r\n"
-                 "ChatGPT-Account-Id: %s\r\n"
-                 "User-Agent: codex-cli\r\n"
-                 "Connection: close\r\n\r\n",
-                 codex_tok, codex_acc);
-    }
-    if (agy_tok[0]) {
-        snprintf(agy_req, sizeof(agy_req),
-                 "POST /v1internal:retrieveUserQuotaSummary HTTP/1.1\r\n"
-                 "Host: cloudcode-pa.googleapis.com\r\n"
-                 "Authorization: Bearer %s\r\n"
-                 "Content-Type: application/json\r\n"
-                 "User-Agent: antigravity\r\n"
-                 "Content-Length: 2\r\n"
-                 "Connection: close\r\n\r\n{}",
-                 agy_tok);
     }
 
     g_ssl_ctx = SSL_CTX_new(TLS_client_method());
@@ -623,10 +810,6 @@ int main(void) {
     HttpJob job_agy = {.host = "cloudcode-pa.googleapis.com", .request = agy_req};
 
     pthread_t t_claude, t_codex, t_agy;
-    int run_claude = (claude_tok[0] != '\0');
-    int run_codex = (codex_tok[0] != '\0');
-    int run_agy = (agy_tok[0] != '\0');
-
     if (run_claude) pthread_create(&t_claude, NULL, http_worker, &job_claude);
     if (run_codex) pthread_create(&t_codex, NULL, http_worker, &job_codex);
     if (run_agy) pthread_create(&t_agy, NULL, http_worker, &job_agy);
@@ -634,6 +817,19 @@ int main(void) {
     if (run_claude) pthread_join(t_claude, NULL);
     if (run_codex) pthread_join(t_codex, NULL);
     if (run_agy) pthread_join(t_agy, NULL);
+
+    if (has_claude && (!run_claude || (!job_claude.ok && (job_claude.status == 401 || job_claude.status == 403)))) {
+        run_claude = 1;
+        fallback_claude(home, &job_claude, claude_req, sizeof(claude_req));
+    }
+    if (has_codex && (!run_codex || (!job_codex.ok && (job_codex.status == 401 || job_codex.status == 403)))) {
+        run_codex = 1;
+        fallback_codex(home, &job_codex, codex_req, sizeof(codex_req));
+    }
+    if (has_agy && (!run_agy || (!job_agy.ok && job_agy.status >= 400))) {
+        run_agy = 1;
+        fallback_agy(&job_agy);
+    }
 
     time_t now = time(NULL);
     Row rows[32];

@@ -19,42 +19,83 @@ if [[ -f ~/.gemini/antigravity-cli/antigravity-oauth-token ]]; then
   agy_token=$(jq -r '.token.access_token // empty' ~/.gemini/antigravity-cli/antigravity-oauth-token)
 fi
 
-pids=()
-if [[ -n "$claude_tok" ]]; then
-  curl -sS --max-time 10 \
-    -H "Authorization: Bearer ${claude_tok}" \
+fetch_claude() {
+  local tok="$1"
+  curl -sS --max-time 10 -o "$tmpdir/claude.json" -w '%{http_code}' \
+    -H "Authorization: Bearer ${tok}" \
     -H "anthropic-beta: oauth-2025-04-20" \
     -H "User-Agent: claude-code/2.1.348" \
     -H "Content-Type: application/json" \
-    "https://api.anthropic.com/api/oauth/usage" \
-    > "$tmpdir/claude.json" &
+    "https://api.anthropic.com/api/oauth/usage" > "$tmpdir/claude.code" || true
+}
+
+fetch_codex() {
+  local tok="$1" acc="$2"
+  curl -sS --max-time 10 -o "$tmpdir/codex.json" -w '%{http_code}' \
+    -H "Authorization: Bearer ${tok}" \
+    -H "ChatGPT-Account-Id: ${acc}" \
+    -H "User-Agent: codex-cli" \
+    "https://chatgpt.com/backend-api/wham/usage" > "$tmpdir/codex.code" || true
+}
+
+fetch_agy() {
+  local tok="$1"
+  curl -sS --max-time 10 -o "$tmpdir/agy.json" -w '%{http_code}' \
+    -X POST \
+    -H "Authorization: Bearer ${tok}" \
+    -H "Content-Type: application/json" \
+    -H "User-Agent: antigravity" \
+    -d '{}' \
+    "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary" > "$tmpdir/agy.code" || true
+}
+
+pids=()
+if [[ -n "$claude_tok" ]]; then
+  fetch_claude "$claude_tok" &
   pids+=($!)
 fi
 
 if [[ ${#codex_auth[@]} -ge 2 && -n "${codex_auth[0]}" ]]; then
-  curl -sS --max-time 10 \
-    -H "Authorization: Bearer ${codex_auth[0]}" \
-    -H "ChatGPT-Account-Id: ${codex_auth[1]}" \
-    -H "User-Agent: codex-cli" \
-    "https://chatgpt.com/backend-api/wham/usage" \
-    > "$tmpdir/codex.json" &
+  fetch_codex "${codex_auth[0]}" "${codex_auth[1]}" &
   pids+=($!)
 fi
 
 if [[ -n "$agy_token" ]]; then
-  curl -sS --max-time 10 \
-    -X POST \
-    -H "Authorization: Bearer ${agy_token}" \
-    -H "Content-Type: application/json" \
-    -H "User-Agent: antigravity" \
-    -d '{}' \
-    "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary" \
-    > "$tmpdir/agy.json" &
+  fetch_agy "$agy_token" &
   pids+=($!)
 fi
 
 if (( ${#pids[@]} > 0 )); then
   wait "${pids[@]}"
+fi
+
+if [[ -f ~/.claude/.credentials.json ]]; then
+  c_code=$(cat "$tmpdir/claude.code" 2>/dev/null || echo "")
+  if [[ -z "$claude_tok" || "$c_code" == "401" || "$c_code" == "403" ]]; then
+    if claude auth status </dev/null >/dev/null 2>&1; then
+      claude -p --no-session-persistence --tools "" --strict-mcp-config --disable-slash-commands --setting-sources user --model haiku ok </dev/null >/dev/null 2>&1 || true
+      claude_tok=$(jq -r '.claudeAiOauth.accessToken // empty' ~/.claude/.credentials.json)
+      [[ -n "$claude_tok" ]] && fetch_claude "$claude_tok"
+    fi
+  fi
+fi
+
+if [[ -f ~/.codex/auth.json ]]; then
+  x_code=$(cat "$tmpdir/codex.code" 2>/dev/null || echo "")
+  if [[ ${#codex_auth[@]} -lt 2 || -z "${codex_auth[0]}" || "$x_code" == "401" || "$x_code" == "403" ]]; then
+    if codex login status </dev/null >/dev/null 2>&1; then
+      codex exec --ephemeral --skip-git-repo-check --ignore-user-config --ignore-rules ok </dev/null >/dev/null 2>&1 || true
+      readarray -t codex_auth < <(jq -r '.tokens.access_token, .tokens.account_id' ~/.codex/auth.json)
+      [[ ${#codex_auth[@]} -ge 2 && -n "${codex_auth[0]}" ]] && fetch_codex "${codex_auth[0]}" "${codex_auth[1]}"
+    fi
+  fi
+fi
+
+if [[ -f ~/.gemini/antigravity-cli/antigravity-oauth-token ]]; then
+  a_code=$(cat "$tmpdir/agy.code" 2>/dev/null || echo "0")
+  if [[ -z "$agy_token" || "$a_code" -ge 400 ]]; then
+    agy usage --json </dev/null 2>/dev/null > "$tmpdir/agy.json" || true
+  fi
 fi
 
 now_epoch=$(date +%s)
@@ -82,12 +123,12 @@ now_epoch=$(date +%s)
 
   if [[ -f "$tmpdir/agy.json" ]]; then
     jq -r '
-      .groups[] |
-      select(.displayName | test("Gemini"; "i")) |
+      (.groups // .command.data.groups // [])[] |
+      select((.displayName // .name // "") | test("Gemini"; "i")) |
       .buckets[] |
       (if .window == "weekly" then "Weekly" else .window end) as $w |
       (if .window == "weekly" then 604800 elif .window == "5h" then 18000 else 0 end) as $dur |
-      "\($w)\tagy\t\((.remainingFraction * 100) | round)\t\($dur)\t\(.resetTime)"
+      "\($w)\tagy\t\(((.remainingFraction // .remaining_fraction) * 100) | round)\t\($dur)\t\(.resetTime // .reset_time)"
     ' "$tmpdir/agy.json"
   fi
 } | while IFS=$'\t' read -r win tool left dur reset_raw; do
