@@ -892,14 +892,16 @@ int main(void) {
     }
     printf("%s\n", rst);
 
-    for (int pass = 1; pass >= 0; pass--) {
+    int any_printed = 0;
+    for (int pass = 0; pass <= 1; pass++) {
         int printed_hdr = 0;
         for (int i = 0; i < nrows; i++) {
             if (rows[i].is_weekly != pass) continue;
             if (!printed_hdr) {
-                if (pass == 0) putchar('\n');
+                if (any_printed) putchar('\n');
                 printf("%s%s%s\n", bold, pass ? "Weekly" : "5h", rst);
                 printed_hdr = 1;
+                any_printed = 1;
             }
             const char *bar_col = "";
             if (color) {

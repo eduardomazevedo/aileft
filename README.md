@@ -1,6 +1,6 @@
 # aileft
 
-Tiny C tool printing weekly & 5h quota `% left`, `time left %`, and reset times for `claude`, `codex`, and `agy`.
+Tiny C tool printing 5h & weekly quota `% left`, `time left %`, and reset times for `claude`, `codex`, and `agy`.
 
 ## Install
 

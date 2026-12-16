@@ -169,7 +169,7 @@ now_epoch=$(date +%s)
   for ((i=0; i<10; i++)); do
     if (( i < filled )); then bar+="█"; else bar+="░"; fi
   done
-  order=$([[ "$win" == "Weekly" ]] && echo 0 || echo 1)
+  order=$([[ "$win" == "Weekly" ]] && echo 1 || echo 0)
   printf "%d\t%s\t%s\t%s\t%s%%\t%s\t%s\n" "$order" "$win" "$tool" "$bar" "$left" "$time_str" "$reset_fmt"
 done | sort -t$'\t' -k1,1n -s | awk -F'\t' '
 BEGIN {
