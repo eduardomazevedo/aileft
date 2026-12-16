@@ -258,15 +258,30 @@ static void *http_worker(void *arg) {
 }
 
 static time_t parse_iso8601_utc(const char *s) {
+    if (!s || !*s) return 0;
     struct tm tm = {0};
-    if (sscanf(s, "%d-%d-%dT%d:%d:%d",
+    int n = 0;
+    if (sscanf(s, "%d-%d-%dT%d:%d:%d%n",
                &tm.tm_year, &tm.tm_mon, &tm.tm_mday,
-               &tm.tm_hour, &tm.tm_min, &tm.tm_sec) != 6) {
+               &tm.tm_hour, &tm.tm_min, &tm.tm_sec, &n) != 6) {
         return 0;
     }
     tm.tm_year -= 1900;
     tm.tm_mon -= 1;
-    return timegm(&tm);
+    time_t t = timegm(&tm);
+    const char *tz = s + n;
+    if (*tz == '.') {
+        tz++;
+        while (isdigit((unsigned char)*tz)) tz++;
+    }
+    if (*tz == '+' || *tz == '-') {
+        int sign = (*tz == '+') ? 1 : -1;
+        int oh = 0, om = 0;
+        if (sscanf(tz + 1, "%2d:%2d", &oh, &om) >= 1) {
+            t -= sign * (oh * 3600 + om * 60);
+        }
+    }
+    return t;
 }
 
 static void make_bar(long pct, int color, const char *fg, char *out, size_t out_sz) {
@@ -312,6 +327,11 @@ static void make_bar(long pct, int color, const char *fg, char *out, size_t out_
 }
 
 static void format_row_times(Row *r, time_t reset_epoch, time_t now, long dur_secs) {
+    if (reset_epoch <= 0) {
+        snprintf(r->time_left, sizeof(r->time_left), "-");
+        snprintf(r->resets, sizeof(r->resets), "-");
+        return;
+    }
     long rem = (long)(reset_epoch - now);
     if (rem < 0) rem = 0;
     if (dur_secs > 0) {
@@ -336,6 +356,43 @@ static void format_row_times(Row *r, time_t reset_epoch, time_t now, long dur_se
         snprintf(r->resets, sizeof(r->resets), "%s (%ldh %ldm)", datebuf, hours, mins);
     } else {
         snprintf(r->resets, sizeof(r->resets), "%s (%ldm)", datebuf, mins);
+    }
+}
+
+static void parse_claude(const char *json, time_t now, Row *rows, int *nrows) {
+    static const struct {
+        const char *key;
+        const char *label;
+        long dur_secs;
+        int is_weekly;
+    } specs[2] = {
+        {"seven_day", "Weekly", 604800, 1},
+        {"five_hour", "5h",     18000,  0},
+    };
+    const char *end = json + strlen(json);
+    for (int i = 0; i < 2; i++) {
+        const char *w = json_find_key(json, end, specs[i].key);
+        if (!w || *w != '{') continue;
+        const char *w_end = json_match_brace(w, end);
+        if (!w_end) continue;
+
+        double used = 0;
+        if (!json_read_double(json_find_key(w, w_end, "utilization"), &used)) continue;
+
+        char reset_str[64] = "";
+        json_read_str(json_find_key(w, w_end, "resets_at"), reset_str, sizeof(reset_str));
+
+        Row r = {0};
+        snprintf(r.window, sizeof(r.window), "%s", specs[i].label);
+        r.is_weekly = specs[i].is_weekly;
+        snprintf(r.tool, sizeof(r.tool), "claude");
+        long left = 100 - lround(used);
+        if (left < 0) left = 0;
+        if (left > 100) left = 100;
+        r.left_pct = left;
+        snprintf(r.left, sizeof(r.left), "%ld%%", left);
+        format_row_times(&r, parse_iso8601_utc(reset_str), now, specs[i].dur_secs);
+        rows[(*nrows)++] = r;
     }
 }
 
@@ -394,7 +451,11 @@ static void parse_agy(const char *json, time_t now, Row *rows, int *nrows) {
 
         char dname[64] = "";
         json_read_str(json_find_key(p, g_end, "displayName"), dname, sizeof(dname));
-        const char *tool_name = (strcasestr(dname, "Gemini") != NULL) ? "agy (Gemini)" : "agy (Claude/GPT)";
+        if (strcasestr(dname, "Gemini") == NULL) {
+            p = g_end;
+            continue;
+        }
+        const char *tool_name = "agy";
 
         const char *buckets = json_find_key(p, g_end, "buckets");
         if (buckets && *buckets == '[') {
@@ -438,6 +499,32 @@ static void parse_agy(const char *json, time_t now, Row *rows, int *nrows) {
     }
 }
 
+static char *read_claude_creds(const char *home) {
+    char claude_path[512];
+    snprintf(claude_path, sizeof(claude_path), "%s/.claude/.credentials.json", home);
+    char *data = read_file_str(claude_path);
+    if (data) return data;
+#ifdef __APPLE__
+    FILE *p = popen("security find-generic-password -s 'Claude Code-credentials' -w 2>/dev/null", "r");
+    if (!p) return NULL;
+    char *buf = malloc(16384);
+    if (!buf) {
+        pclose(p);
+        return NULL;
+    }
+    size_t n = fread(buf, 1, 16383, p);
+    pclose(p);
+    if (n == 0) {
+        free(buf);
+        return NULL;
+    }
+    buf[n] = '\0';
+    return buf;
+#else
+    return NULL;
+#endif
+}
+
 int main(void) {
     const char *home = getenv("HOME");
     if (!home) return 1;
@@ -446,84 +533,135 @@ int main(void) {
     snprintf(codex_path, sizeof(codex_path), "%s/.codex/auth.json", home);
     snprintf(agy_path, sizeof(agy_path), "%s/.gemini/antigravity-cli/antigravity-oauth-token", home);
 
+    char *claude_auth = read_claude_creds(home);
     char *codex_auth = read_file_str(codex_path);
     char *agy_auth = read_file_str(agy_path);
-    if (!codex_auth || !agy_auth) {
+    if (!claude_auth && !codex_auth && !agy_auth) {
         fprintf(stderr, "error: failed to read auth files\n");
         return 1;
     }
 
-    char codex_tok[4096] = "", codex_acc[128] = "", agy_tok[4096] = "";
-    const char *c_end = codex_auth + strlen(codex_auth);
-    const char *tokens = json_find_key(codex_auth, c_end, "tokens");
-    if (tokens) {
-        const char *t_end = json_match_brace(tokens, c_end);
-        if (t_end) {
-            json_read_str(json_find_key(tokens, t_end, "access_token"), codex_tok, sizeof(codex_tok));
-            json_read_str(json_find_key(tokens, t_end, "account_id"), codex_acc, sizeof(codex_acc));
+    char claude_tok[4096] = "", codex_tok[4096] = "", codex_acc[128] = "", agy_tok[4096] = "";
+    if (claude_auth) {
+        const char *cl_end = claude_auth + strlen(claude_auth);
+        const char *oauth = json_find_key(claude_auth, cl_end, "claudeAiOauth");
+        if (oauth) {
+            const char *o_end = json_match_brace(oauth, cl_end);
+            if (o_end) {
+                json_read_str(json_find_key(oauth, o_end, "accessToken"), claude_tok, sizeof(claude_tok));
+            }
         }
     }
 
-    const char *a_end = agy_auth + strlen(agy_auth);
-    const char *atoken = json_find_key(agy_auth, a_end, "token");
-    if (atoken) {
-        const char *at_end = json_match_brace(atoken, a_end);
-        if (at_end) {
-            json_read_str(json_find_key(atoken, at_end, "access_token"), agy_tok, sizeof(agy_tok));
+    if (codex_auth) {
+        const char *c_end = codex_auth + strlen(codex_auth);
+        const char *tokens = json_find_key(codex_auth, c_end, "tokens");
+        if (tokens) {
+            const char *t_end = json_match_brace(tokens, c_end);
+            if (t_end) {
+                json_read_str(json_find_key(tokens, t_end, "access_token"), codex_tok, sizeof(codex_tok));
+                json_read_str(json_find_key(tokens, t_end, "account_id"), codex_acc, sizeof(codex_acc));
+            }
         }
     }
 
+    if (agy_auth) {
+        const char *a_end = agy_auth + strlen(agy_auth);
+        const char *atoken = json_find_key(agy_auth, a_end, "token");
+        if (atoken) {
+            const char *at_end = json_match_brace(atoken, a_end);
+            if (at_end) {
+                json_read_str(json_find_key(atoken, at_end, "access_token"), agy_tok, sizeof(agy_tok));
+            }
+        }
+    }
+
+    free(claude_auth);
     free(codex_auth);
     free(agy_auth);
 
-    char codex_req[8192], agy_req[8192];
-    snprintf(codex_req, sizeof(codex_req),
-             "GET /backend-api/wham/usage HTTP/1.1\r\n"
-             "Host: chatgpt.com\r\n"
-             "Authorization: Bearer %s\r\n"
-             "ChatGPT-Account-Id: %s\r\n"
-             "User-Agent: codex-cli\r\n"
-             "Connection: close\r\n\r\n",
-             codex_tok, codex_acc);
-
-    snprintf(agy_req, sizeof(agy_req),
-             "POST /v1internal:retrieveUserQuotaSummary HTTP/1.1\r\n"
-             "Host: cloudcode-pa.googleapis.com\r\n"
-             "Authorization: Bearer %s\r\n"
-             "Content-Type: application/json\r\n"
-             "User-Agent: antigravity\r\n"
-             "Content-Length: 2\r\n"
-             "Connection: close\r\n\r\n{}",
-             agy_tok);
+    char claude_req[8192], codex_req[8192], agy_req[8192];
+    if (claude_tok[0]) {
+        snprintf(claude_req, sizeof(claude_req),
+                 "GET /api/oauth/usage HTTP/1.1\r\n"
+                 "Host: api.anthropic.com\r\n"
+                 "Authorization: Bearer %s\r\n"
+                 "anthropic-beta: oauth-2025-04-20\r\n"
+                 "User-Agent: claude-code/2.1.348\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Connection: close\r\n\r\n",
+                 claude_tok);
+    }
+    if (codex_tok[0]) {
+        snprintf(codex_req, sizeof(codex_req),
+                 "GET /backend-api/wham/usage HTTP/1.1\r\n"
+                 "Host: chatgpt.com\r\n"
+                 "Authorization: Bearer %s\r\n"
+                 "ChatGPT-Account-Id: %s\r\n"
+                 "User-Agent: codex-cli\r\n"
+                 "Connection: close\r\n\r\n",
+                 codex_tok, codex_acc);
+    }
+    if (agy_tok[0]) {
+        snprintf(agy_req, sizeof(agy_req),
+                 "POST /v1internal:retrieveUserQuotaSummary HTTP/1.1\r\n"
+                 "Host: cloudcode-pa.googleapis.com\r\n"
+                 "Authorization: Bearer %s\r\n"
+                 "Content-Type: application/json\r\n"
+                 "User-Agent: antigravity\r\n"
+                 "Content-Length: 2\r\n"
+                 "Connection: close\r\n\r\n{}",
+                 agy_tok);
+    }
 
     g_ssl_ctx = SSL_CTX_new(TLS_client_method());
     SSL_CTX_set_default_verify_paths(g_ssl_ctx);
     SSL_CTX_set_verify(g_ssl_ctx, SSL_VERIFY_PEER, NULL);
 
+    HttpJob job_claude = {.host = "api.anthropic.com", .request = claude_req};
     HttpJob job_codex = {.host = "chatgpt.com", .request = codex_req};
     HttpJob job_agy = {.host = "cloudcode-pa.googleapis.com", .request = agy_req};
 
-    pthread_t t1, t2;
-    pthread_create(&t1, NULL, http_worker, &job_codex);
-    pthread_create(&t2, NULL, http_worker, &job_agy);
-    pthread_join(t1, NULL);
-    pthread_join(t2, NULL);
+    pthread_t t_claude, t_codex, t_agy;
+    int run_claude = (claude_tok[0] != '\0');
+    int run_codex = (codex_tok[0] != '\0');
+    int run_agy = (agy_tok[0] != '\0');
+
+    if (run_claude) pthread_create(&t_claude, NULL, http_worker, &job_claude);
+    if (run_codex) pthread_create(&t_codex, NULL, http_worker, &job_codex);
+    if (run_agy) pthread_create(&t_agy, NULL, http_worker, &job_agy);
+
+    if (run_claude) pthread_join(t_claude, NULL);
+    if (run_codex) pthread_join(t_codex, NULL);
+    if (run_agy) pthread_join(t_agy, NULL);
 
     time_t now = time(NULL);
-    Row rows[16];
+    Row rows[32];
     int nrows = 0;
 
-    if (job_codex.ok) {
-        parse_codex(job_codex.body, now, rows, &nrows);
-    } else {
-        fprintf(stderr, "error: codex: %s\n", job_codex.err);
+    if (run_claude) {
+        if (job_claude.ok) {
+            parse_claude(job_claude.body, now, rows, &nrows);
+        } else {
+            fprintf(stderr, "error: claude: %s\n", job_claude.err);
+        }
     }
-    if (job_agy.ok) {
-        parse_agy(job_agy.body, now, rows, &nrows);
-    } else {
-        fprintf(stderr, "error: agy: %s\n", job_agy.err);
+    if (run_codex) {
+        if (job_codex.ok) {
+            parse_codex(job_codex.body, now, rows, &nrows);
+        } else {
+            fprintf(stderr, "error: codex: %s\n", job_codex.err);
+        }
+    }
+    if (run_agy) {
+        if (job_agy.ok) {
+            parse_agy(job_agy.body, now, rows, &nrows);
+        } else {
+            fprintf(stderr, "error: agy: %s\n", job_agy.err);
+        }
     }
 
+    free(job_claude.body);
     free(job_codex.body);
     free(job_agy.body);
     SSL_CTX_free(g_ssl_ctx);
@@ -584,5 +722,6 @@ int main(void) {
         }
     }
 
-    return (job_codex.ok && job_agy.ok) ? 0 : 1;
+    int all_ok = (!run_claude || job_claude.ok) && (!run_codex || job_codex.ok) && (!run_agy || job_agy.ok);
+    return (nrows > 0 && all_ok) ? 0 : 1;
 }

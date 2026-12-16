@@ -4,76 +4,123 @@ set -euo pipefail
 tmpdir=$(mktemp -d)
 trap 'rm -rf "$tmpdir"' EXIT
 
-readarray -t codex_auth < <(jq -r '.tokens.access_token, .tokens.account_id' ~/.codex/auth.json)
-agy_token=$(jq -r '.token.access_token' ~/.gemini/antigravity-cli/antigravity-oauth-token)
+claude_tok=""
+if [[ -f ~/.claude/.credentials.json ]]; then
+  claude_tok=$(jq -r '.claudeAiOauth.accessToken // empty' ~/.claude/.credentials.json)
+fi
 
-curl -sS --max-time 10 \
-  -H "Authorization: Bearer ${codex_auth[0]}" \
-  -H "ChatGPT-Account-Id: ${codex_auth[1]}" \
-  -H "User-Agent: codex-cli" \
-  "https://chatgpt.com/backend-api/wham/usage" \
-  > "$tmpdir/codex.json" &
-pid_codex=$!
+codex_auth=()
+if [[ -f ~/.codex/auth.json ]]; then
+  readarray -t codex_auth < <(jq -r '.tokens.access_token, .tokens.account_id' ~/.codex/auth.json)
+fi
 
-curl -sS --max-time 10 \
-  -X POST \
-  -H "Authorization: Bearer ${agy_token}" \
-  -H "Content-Type: application/json" \
-  -H "User-Agent: antigravity" \
-  -d '{}' \
-  "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary" \
-  > "$tmpdir/agy.json" &
-pid_agy=$!
+agy_token=""
+if [[ -f ~/.gemini/antigravity-cli/antigravity-oauth-token ]]; then
+  agy_token=$(jq -r '.token.access_token // empty' ~/.gemini/antigravity-cli/antigravity-oauth-token)
+fi
 
-wait "$pid_codex" "$pid_agy"
+pids=()
+if [[ -n "$claude_tok" ]]; then
+  curl -sS --max-time 10 \
+    -H "Authorization: Bearer ${claude_tok}" \
+    -H "anthropic-beta: oauth-2025-04-20" \
+    -H "User-Agent: claude-code/2.1.348" \
+    -H "Content-Type: application/json" \
+    "https://api.anthropic.com/api/oauth/usage" \
+    > "$tmpdir/claude.json" &
+  pids+=($!)
+fi
+
+if [[ ${#codex_auth[@]} -ge 2 && -n "${codex_auth[0]}" ]]; then
+  curl -sS --max-time 10 \
+    -H "Authorization: Bearer ${codex_auth[0]}" \
+    -H "ChatGPT-Account-Id: ${codex_auth[1]}" \
+    -H "User-Agent: codex-cli" \
+    "https://chatgpt.com/backend-api/wham/usage" \
+    > "$tmpdir/codex.json" &
+  pids+=($!)
+fi
+
+if [[ -n "$agy_token" ]]; then
+  curl -sS --max-time 10 \
+    -X POST \
+    -H "Authorization: Bearer ${agy_token}" \
+    -H "Content-Type: application/json" \
+    -H "User-Agent: antigravity" \
+    -d '{}' \
+    "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary" \
+    > "$tmpdir/agy.json" &
+  pids+=($!)
+fi
+
+if (( ${#pids[@]} > 0 )); then
+  wait "${pids[@]}"
+fi
 
 now_epoch=$(date +%s)
 
 {
-  jq -r '
-    .rate_limit | [.primary_window, .secondary_window][] |
-    select(. != null) |
-    (if .limit_window_seconds == 604800 then "Weekly"
-     elif .limit_window_seconds == 18000 then "5h"
-     else "\(.limit_window_seconds / 60 | floor)m" end) as $w |
-    "\($w)\tcodex\t\(100 - (.used_percent | round))\t\(.limit_window_seconds)\t\(.reset_at)"
-  ' "$tmpdir/codex.json"
+  if [[ -f "$tmpdir/claude.json" ]]; then
+    jq -r '
+      [{w: "Weekly", dur: 604800, obj: .seven_day},
+       {w: "5h", dur: 18000, obj: .five_hour}][] |
+      select(.obj != null and .obj.utilization != null) |
+      "\(.w)\tclaude\t\(100 - (.obj.utilization | round))\t\(.dur)\t\(.obj.resets_at // "")"
+    ' "$tmpdir/claude.json"
+  fi
 
-  jq -r '
-    .groups[] |
-    (if (.displayName | test("Gemini"; "i")) then "agy (Gemini)"
-     else "agy (Claude/GPT)" end) as $tool |
-    .buckets[] |
-    (if .window == "weekly" then "Weekly" else .window end) as $w |
-    (if .window == "weekly" then 604800 elif .window == "5h" then 18000 else 0 end) as $dur |
-    "\($w)\t\($tool)\t\((.remainingFraction * 100) | round)\t\($dur)\t\(.resetTime)"
-  ' "$tmpdir/agy.json"
+  if [[ -f "$tmpdir/codex.json" ]]; then
+    jq -r '
+      .rate_limit | [.primary_window, .secondary_window][] |
+      select(. != null) |
+      (if .limit_window_seconds == 604800 then "Weekly"
+       elif .limit_window_seconds == 18000 then "5h"
+       else "\(.limit_window_seconds / 60 | floor)m" end) as $w |
+      "\($w)\tcodex\t\(100 - (.used_percent | round))\t\(.limit_window_seconds)\t\(.reset_at)"
+    ' "$tmpdir/codex.json"
+  fi
+
+  if [[ -f "$tmpdir/agy.json" ]]; then
+    jq -r '
+      .groups[] |
+      select(.displayName | test("Gemini"; "i")) |
+      .buckets[] |
+      (if .window == "weekly" then "Weekly" else .window end) as $w |
+      (if .window == "weekly" then 604800 elif .window == "5h" then 18000 else 0 end) as $dur |
+      "\($w)\tagy\t\((.remainingFraction * 100) | round)\t\($dur)\t\(.resetTime)"
+    ' "$tmpdir/agy.json"
+  fi
 } | while IFS=$'\t' read -r win tool left dur reset_raw; do
-  if [[ "$reset_raw" =~ ^[0-9]+$ ]]; then
-    reset_epoch="$reset_raw"
-  else
-    reset_epoch=$(date -d "$reset_raw" +%s)
-  fi
-  rem=$(( reset_epoch - now_epoch ))
-  (( rem < 0 )) && rem=0
-  if (( dur > 0 )); then
-    time_pct=$(( (rem * 100 + dur / 2) / dur ))
-    (( time_pct > 100 )) && time_pct=100
-    time_str="${time_pct}%"
-  else
+  if [[ -z "$reset_raw" ]]; then
     time_str="-"
-  fi
-  days=$(( rem / 86400 ))
-  hours=$(( (rem % 86400) / 3600 ))
-  mins=$(( (rem % 3600) / 60 ))
-  if (( days > 0 )); then
-    rel="${days}d ${hours}h"
-  elif (( hours > 0 )); then
-    rel="${hours}h ${mins}m"
+    reset_fmt="-"
   else
-    rel="${mins}m"
+    if [[ "$reset_raw" =~ ^[0-9]+$ ]]; then
+      reset_epoch="$reset_raw"
+    else
+      reset_epoch=$(date -d "$reset_raw" +%s)
+    fi
+    rem=$(( reset_epoch - now_epoch ))
+    (( rem < 0 )) && rem=0
+    if (( dur > 0 )); then
+      time_pct=$(( (rem * 100 + dur / 2) / dur ))
+      (( time_pct > 100 )) && time_pct=100
+      time_str="${time_pct}%"
+    else
+      time_str="-"
+    fi
+    days=$(( rem / 86400 ))
+    hours=$(( (rem % 86400) / 3600 ))
+    mins=$(( (rem % 3600) / 60 ))
+    if (( days > 0 )); then
+      rel="${days}d ${hours}h"
+    elif (( hours > 0 )); then
+      rel="${hours}h ${mins}m"
+    else
+      rel="${mins}m"
+    fi
+    reset_fmt="$(date -d "@$reset_epoch" '+%b %d %H:%M') ($rel)"
   fi
-  reset_fmt="$(date -d "@$reset_epoch" '+%b %d %H:%M') ($rel)"
   filled=$(( (left + 5) / 10 ))
   (( filled < 0 )) && filled=0
   (( filled > 10 )) && filled=10
